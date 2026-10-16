@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>revu</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%232f81f7'/><path d='M4 5h8M4 8h5M4 11h7' stroke='white' stroke-width='1.6' stroke-linecap='round'/></svg>" />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="brand">revu</span>
+      <span id="repo-title" class="repo-title"></span>
+      <div class="mode" role="group" aria-label="Diff mode">
+        <button data-action="mode" data-mode="unstaged">Unstaged</button>
+        <button data-action="mode" data-mode="head">All uncommitted</button>
+      </div>
+      <span class="spacer"></span>
+      <span id="live" class="live" title="Live updates"></span>
+      <div id="review-slot" class="review-slot"></div>
+    </header>
+    <div class="layout">
+      <nav class="sidebar">
+        <input id="repo-filter" class="filter" placeholder="Filter repos" autocomplete="off" />
+        <div id="repos" class="repos"></div>
+        <div id="files" class="files"></div>
+      </nav>
+      <main id="main" class="main"><p class="empty">Loading…</p></main>
+    </div>
+    <div id="toast" class="toast" hidden></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
