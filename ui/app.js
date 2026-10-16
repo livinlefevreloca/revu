@@ -1,6 +1,8 @@
 // revu web UI: one module, no build step. State lives in `state`; every change
 // calls render(), which rebuilds the page from it while keeping drafts and focus.
 
+import hljs from '/vendor/highlight.js';
+
 const params = new URLSearchParams(location.search);
 const token = params.get('token') ?? '';
 
@@ -40,28 +42,53 @@ async function api(path, body) {
   return json;
 }
 
+// Raw JSON of the last responses: a live update that changes nothing skips the re-render.
+let lastRepos = '';
+let lastDiff = '';
+let diffSeq = 0;
+
+/** Load the repo list; resolves true when it changed. */
 async function loadRepos() {
-  const { me, repos } = await api('/api/repos');
+  const json = await api('/api/repos');
+  const raw = JSON.stringify(json);
+  if (raw === lastRepos) return false;
+  lastRepos = raw;
+  const { me, repos } = json;
   state.me = me;
   state.repos = repos;
   if (!state.repoId || !repos.some((r) => r.id === state.repoId)) {
     state.repoId = (repos.find((r) => r.changed > 0 || r.open > 0) ?? repos[0])?.id ?? null;
   }
+  return true;
 }
 
+/** Load the selected repo's diff; resolves true when it changed and is still the latest request. */
 async function loadDiff() {
+  const seq = ++diffSeq;
   if (!state.repoId) {
     state.data = null;
-    return;
+    return true;
   }
-  state.data = await api(`/api/diff?repo=${encodeURIComponent(state.repoId)}&mode=${state.mode}`);
+  const json = await api(`/api/diff?repo=${encodeURIComponent(state.repoId)}&mode=${state.mode}`);
+  // A newer request (repo or mode switch) superseded this one while it was in flight.
+  if (seq !== diffSeq) return false;
+  const raw = JSON.stringify(json);
+  if (raw === lastDiff) return false;
+  lastDiff = raw;
+  state.data = json;
+  return true;
 }
 
-async function refresh({ repos = true } = {}) {
+/**
+ * Reload the diff and the repo list in parallel. The repo list runs git status
+ * in every repo, so the diff renders as soon as it arrives instead of waiting.
+ */
+async function refresh({ repos = true, diff = true } = {}) {
   try {
-    if (repos) await loadRepos();
-    await loadDiff();
-    render();
+    await Promise.all([
+      diff && loadDiff().then((changed) => changed && render()),
+      repos && loadRepos().then((changed) => changed && renderChrome()),
+    ]);
   } catch (err) {
     toast(err.message);
   }
@@ -74,6 +101,7 @@ async function act(path, body, after) {
   try {
     await api(path, { repo: state.repoId, ...body });
     after?.();
+    render();
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -89,6 +117,14 @@ function render() {
   renderTopbar();
   renderSidebar();
   renderMain();
+  restoreFocus(focus);
+}
+
+/** Topbar and sidebar only, for repo-list updates and the review popover. */
+function renderChrome() {
+  const focus = captureFocus();
+  renderTopbar();
+  renderSidebar();
   restoreFocus(focus);
 }
 
@@ -228,6 +264,7 @@ function renderFile({ path, diff, threads }) {
 }
 
 function renderTable(path, diff, threads, placed) {
+  const lang = langFor(path);
   const rows = [];
   for (const hunk of diff.hunks) {
     rows.push(`<tr class="hunk"><td colspan="3">${esc(hunk.header)}</td></tr>`);
@@ -237,7 +274,7 @@ function renderTable(path, diff, threads, placed) {
       rows.push(`<tr class="line ${l.kind}">
         <td class="num">${l.oldLine ?? ''}</td>
         <td class="num">${l.newLine ?? ''}<button class="add-btn" data-action="compose" data-file="${esc(path)}" data-line="${line}" data-side="${side}" title="Comment on this line">+</button></td>
-        <td class="code">${esc(l.text)}</td></tr>`);
+        <td class="code">${highlight(l.text, lang)}</td></tr>`);
       const here = threads.filter(
         (t) => !placed.has(t.id) && t.location.line === line && t.anchor.side === side && (side === 'old' || l.kind !== 'del'),
       );
@@ -354,7 +391,7 @@ document.addEventListener('click', async (e) => {
   if (!el) {
     if (state.reviewOpen && !e.target.closest('.popover')) {
       state.reviewOpen = false;
-      render();
+      renderChrome();
     }
     return;
   }
@@ -455,7 +492,7 @@ document.addEventListener('click', async (e) => {
       break;
     case 'review-toggle':
       state.reviewOpen = !state.reviewOpen;
-      render();
+      renderChrome();
       break;
     case 'review-submit':
       await submitReview();
@@ -514,11 +551,17 @@ function connect() {
   const live = $('#live');
   es.onopen = () => live.classList.add('on');
   es.onerror = () => live.classList.remove('on');
-  let timer = null;
+  let diffTimer = null;
+  let reposTimer = null;
   es.onmessage = (msg) => {
     const { repo } = JSON.parse(msg.data);
-    clearTimeout(timer);
-    timer = setTimeout(() => refresh({ repos: true }), repo === state.repoId ? 50 : 500);
+    if (repo === state.repoId) {
+      clearTimeout(diffTimer);
+      diffTimer = setTimeout(() => refresh({ repos: false }), 50);
+    }
+    // Sidebar counts can lag; git status across every repo is the slow call.
+    clearTimeout(reposTimer);
+    reposTimer = setTimeout(() => refresh({ diff: false }), 1000);
   };
 }
 
@@ -546,6 +589,38 @@ function restoreFocus(focus) {
 }
 
 // ---------- helpers ----------
+
+const EXTENSION_LANGUAGES = {
+  tsx: 'typescript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript', mts: 'typescript',
+  html: 'xml', htm: 'xml', vue: 'xml', svg: 'xml', yml: 'yaml', tf: 'ini', toml: 'ini', cfg: 'ini',
+  zsh: 'bash', sh: 'bash', h: 'c', hpp: 'cpp', cc: 'cpp', kts: 'kotlin', pyi: 'python', lkml: 'yaml',
+};
+const SPECIAL_FILES = { Makefile: 'makefile', Dockerfile: 'bash', Gemfile: 'ruby', Rakefile: 'ruby' };
+
+/** highlight.js language for a path, or null to render plain text. */
+function langFor(path) {
+  const name = basename(path);
+  if (SPECIAL_FILES[name]) return SPECIAL_FILES[name];
+  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  const lang = EXTENSION_LANGUAGES[ext] ?? ext;
+  return lang && hljs.getLanguage(lang) ? lang : null;
+}
+
+// Lines are highlighted one at a time, so a construct spanning lines (a block
+// comment, a triple-quoted string) only colours its first line. Results are
+// cached because every live update re-renders the whole diff.
+const highlightCache = new Map();
+function highlight(text, lang) {
+  if (!lang || !text) return esc(text);
+  const key = `${lang}\0${text}`;
+  let html = highlightCache.get(key);
+  if (html === undefined) {
+    html = hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
+    if (highlightCache.size > 50_000) highlightCache.clear();
+    highlightCache.set(key, html);
+  }
+  return html;
+}
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -621,6 +696,9 @@ function storageSet(key, value) {
 if (!token) {
   $('#main').innerHTML = `<p class="empty">Open the URL printed by <code>revu serve</code>; it includes the access token.</p>`;
 } else {
-  refresh();
+  // The repo list decides which repo is selected, so it has to land before the first diff.
+  loadRepos()
+    .then(() => (renderChrome(), refresh({ repos: false })))
+    .catch((err) => toast(err.message));
   connect();
 }

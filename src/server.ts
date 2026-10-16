@@ -16,6 +16,12 @@ export interface ServeOptions {
 }
 
 const UI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'ui');
+const HLJS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'node_modules', '@highlightjs', 'cdn-assets');
+const VENDOR_FILES: Record<string, string> = {
+  '/vendor/highlight.js': join(HLJS_DIR, 'es', 'highlight.min.js'),
+  '/vendor/github.css': join(HLJS_DIR, 'styles', 'github.min.css'),
+  '/vendor/github-dark.css': join(HLJS_DIR, 'styles', 'github-dark.min.css'),
+};
 const TOKEN_FILE = join(homedir(), '.config', 'revu', 'token');
 const MAX_BODY_BYTES = 1024 * 1024;
 const DEBOUNCE_MS = 250;
@@ -39,7 +45,23 @@ export async function serve(opts: ServeOptions): Promise<void> {
     const payload = `data: ${JSON.stringify({ repo })}\n\n`;
     for (const c of clients) c.write(payload);
   });
-  let watchers = watchAll(worktrees, notify);
+  // git status and git diff are the slow calls (seconds across a hundred worktrees),
+  // so results are kept per worktree until the watcher reports a change in it.
+  const cache = new Map<string, Promise<unknown>>();
+  const cached = <T>(key: string, compute: () => Promise<T>): Promise<T> => {
+    let hit = cache.get(key) as Promise<T> | undefined;
+    if (!hit) {
+      hit = compute();
+      cache.set(key, hit);
+      hit.catch(() => cache.get(key) === hit && cache.delete(key));
+    }
+    return hit;
+  };
+  const onChange = (repo: string) => {
+    for (const key of cache.keys()) if (key.startsWith(`${repo}:`)) cache.delete(key);
+    notify(repo);
+  };
+  let watchers = watchAll(worktrees, onChange);
 
   const byId = (id: unknown): Worktree => {
     const wt = worktrees.find((w) => w.id === id);
@@ -48,12 +70,13 @@ export async function serve(opts: ServeOptions): Promise<void> {
   };
 
   const api: Record<string, (req: IncomingMessage, url: URL) => Promise<unknown>> = {
-    'GET /api/repos': async () => ({ me: opts.actor, repos: await Promise.all(worktrees.map((wt) => repoSummary(wt, opts.actor))) }),
+    'GET /api/repos': async () => ({ me: opts.actor, repos: await Promise.all(worktrees.map((wt) => cached(`${wt.id}:summary`, () => repoSummary(wt, opts.actor)))) }),
 
     'POST /api/rescan': async () => {
       worktrees = await discoverWorktrees(opts.roots);
       watchers.forEach((w) => w.close());
-      watchers = watchAll(worktrees, notify);
+      cache.clear();
+      watchers = watchAll(worktrees, onChange);
       return { count: worktrees.length };
     },
 
@@ -62,7 +85,7 @@ export async function serve(opts: ServeOptions): Promise<void> {
       const mode: DiffMode = url.searchParams.get('mode') === 'head' ? 'head' : 'unstaged';
       const store = new Store(wt);
       const [files, threads, reviews] = await Promise.all([
-        diffWorktree(wt, mode),
+        cached(`${wt.id}:diff:${mode}`, () => diffWorktree(wt, mode)),
         store.listThreads(opts.actor),
         store.listReviews(opts.actor),
       ]);
@@ -222,11 +245,16 @@ function watchAll(worktrees: Worktree[], notify: (repo: string) => void): FSWatc
 
 async function serveStatic(pathname: string, res: ServerResponse): Promise<void> {
   const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
-  const full = join(UI_DIR, rel);
-  if (relative(UI_DIR, full).startsWith('..')) throw new HttpError(404, 'not found');
+  const vendor = VENDOR_FILES[pathname];
+  const full = vendor ?? join(UI_DIR, rel);
+  if (!vendor && relative(UI_DIR, full).startsWith('..')) throw new HttpError(404, 'not found');
   const content = await readFile(full).catch(() => null);
   if (!content) throw new HttpError(404, 'not found');
-  res.writeHead(200, { 'content-type': CONTENT_TYPES[extname(full)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+  res.writeHead(200, {
+    'content-type': CONTENT_TYPES[extname(full)] ?? 'application/octet-stream',
+    // Vendored files only change with a dependency bump; our own UI files change while developing it.
+    'cache-control': vendor ? 'max-age=86400' : 'no-store',
+  });
   res.end(content);
 }
 

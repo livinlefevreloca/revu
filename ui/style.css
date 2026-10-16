@@ -91,6 +91,8 @@ code, pre, textarea.code { font-family: var(--mono); font-size: 12px; }
 .empty { color: var(--fg-muted); text-align: center; margin-top: 15vh; }
 
 .file { border: 1px solid var(--border); border-radius: 6px; margin-bottom: 16px; }
+/* Skip layout and paint for files scrolled out of view; the biggest win on large diffs. */
+.file:not(:has(textarea)) { content-visibility: auto; contain-intrinsic-size: auto 600px; }
 .file-head {
   position: sticky; top: -16px; z-index: 5; display: flex; align-items: center; gap: 8px;
   padding: 6px 12px; background: var(--bg-muted); border-bottom: 1px solid var(--border); border-radius: 6px 6px 0 0;
@@ -157,6 +159,8 @@ textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 
 .reply-stub { width: 100%; text-align: left; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--fg-muted); cursor: text; }
 .btn { border: 1px solid var(--border); background: var(--bg-muted); border-radius: 6px; padding: 3px 12px; cursor: pointer; font-size: 13px; font-weight: 500; white-space: nowrap; }
 .btn:hover { background: var(--bg-sunken); }
+.btn, .side-item, .icon-btn, .add-btn { transition: background-color 80ms ease, filter 80ms ease, transform 60ms ease; }
+.btn:active, .add-btn:active { transform: scale(0.97); }
 .btn.primary { background: var(--open); border-color: transparent; color: #fff; }
 .btn.primary:hover { filter: brightness(1.08); }
 .btn.blue { background: var(--accent); border-color: transparent; color: var(--accent-fg); }

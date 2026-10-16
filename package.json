@@ -3,13 +3,18 @@
   "version": "0.1.0",
   "description": "Local GitHub-style review of unstaged changes, shared with Claude through the file system and MCP",
   "type": "module",
-  "bin": { "revu": "bin/revu.ts" },
-  "engines": { "node": ">=23.6" },
+  "bin": {
+    "revu": "bin/revu.ts"
+  },
+  "engines": {
+    "node": ">=23.6"
+  },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@highlightjs/cdn-assets": "11.11.1",
     "@modelcontextprotocol/sdk": "1.31.0",
     "zod": "4.6.5"
   },
