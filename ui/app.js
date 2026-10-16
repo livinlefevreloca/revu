@@ -21,9 +21,16 @@ const state = {
   openReplies: new Set(),
   expanded: new Set(),
   collapsedFiles: new Set(),
+  /** Viewed files start collapsed; this holds the ones reopened anyway. */
+  openedFiles: new Set(),
+  collapsedDirs: new Set(),
+  /** "repo:path" -> fingerprint of the diff when marked viewed; a new change un-views it, like GitHub. */
+  viewed: readJson(storageGet('revu.viewed')),
+  /** Large files the user chose to render. */
+  loadedFiles: new Set(),
   reviewOpen: false,
-  /** Set by actions that open a textarea; the next render focuses it once. */
-  autofocus: false,
+  /** Draft key of a textarea an action just opened; the next render focuses it once. */
+  autofocus: null,
   busy: false,
 };
 
@@ -114,10 +121,39 @@ async function act(path, body, after) {
 
 function render() {
   const focus = captureFocus();
+  const anchor = captureScrollAnchor();
   renderTopbar();
   renderSidebar();
   renderMain();
+  restoreScrollAnchor(anchor);
   restoreFocus(focus);
+}
+
+// Every render replaces the diff's HTML. Offscreen files use content-visibility,
+// so the new elements above the viewport start at an estimated height and the
+// page would jump. Instead, pin one element (the one just clicked, or the one at
+// the top of the viewport) to the same screen position across the render.
+let lastClicked = null;
+
+function scroller() {
+  const main = $('#main');
+  return main.scrollHeight > main.clientHeight ? main : document.scrollingElement;
+}
+
+function captureScrollAnchor() {
+  let el = lastClicked?.isConnected ? lastClicked.closest('[data-anchor]') : null;
+  lastClicked = null;
+  if (!el) {
+    const box = $('#main').getBoundingClientRect();
+    el = document.elementFromPoint(box.left + 60, Math.max(box.top, 0) + 60)?.closest('#main [data-anchor]');
+  }
+  return el ? { key: el.dataset.anchor, top: el.getBoundingClientRect().top } : null;
+}
+
+function restoreScrollAnchor(anchor) {
+  if (!anchor) return;
+  const el = $('#main').querySelector(`[data-anchor="${CSS.escape(anchor.key)}"]`);
+  if (el) scroller().scrollTop += el.getBoundingClientRect().top - anchor.top;
 }
 
 /** Topbar and sidebar only, for repo-list updates and the review popover. */
@@ -183,29 +219,149 @@ function renderSidebar() {
       .join('');
 
   const files = state.data ? fileEntries() : [];
+  const viewedCount = files.filter((f) => isViewed(f)).length;
   $('#files').innerHTML = files.length
-    ? `<div class="section-label">Files</div>` +
-      files
-        .map(({ path, diff, threads }) => {
-          const open = threads.filter((t) => t.status !== 'resolved').length;
-          const { add, del } = diff ? lineStats(diff) : { add: 0, del: 0 };
-          return `<button class="side-item" data-action="jump" data-file="${esc(path)}" title="${esc(path)}">
-            <span class="name">${esc(basename(path))} <span class="sub">${esc(dirname(path))}</span></span>
-            ${open ? `<span class="count open">${open}</span>` : ''}
-            ${add ? `<span class="stat-add">+${add}</span>` : ''}${del ? `<span class="stat-del">−${del}</span>` : ''}</button>`;
-        })
-        .join('')
+    ? `<div class="section-label">Files <span class="hint">· ${viewedCount}/${files.length} viewed</span></div>` +
+      renderTreeNode(compressTree(buildTree(files)), 0)
     : '';
 }
+
+/** Nest file entries under their directories. */
+function buildTree(entries) {
+  const root = { name: '', path: '', dirs: new Map(), files: [] };
+  for (const entry of entries) {
+    let node = root;
+    for (const part of entry.path.split('/').slice(0, -1)) {
+      if (!node.dirs.has(part)) {
+        node.dirs.set(part, { name: part, path: node.path ? `${node.path}/${part}` : part, dirs: new Map(), files: [] });
+      }
+      node = node.dirs.get(part);
+    }
+    node.files.push(entry);
+  }
+  return root;
+}
+
+/** Merge chains of single-child directories into one row ("src/components"), as GitHub does. */
+function compressTree(node) {
+  for (const [key, child] of node.dirs) {
+    let dir = child;
+    while (dir.files.length === 0 && dir.dirs.size === 1) {
+      const [only] = dir.dirs.values();
+      dir = { ...only, name: `${dir.name}/${only.name}` };
+    }
+    node.dirs.set(key, compressTree(dir));
+  }
+  return node;
+}
+
+function renderTreeNode(node, depth) {
+  const dirs = [...node.dirs.values()].sort((a, b) => a.name.localeCompare(b.name));
+  const files = [...node.files].sort((a, b) => a.path.localeCompare(b.path));
+  const pad = (d) => `style="padding-left: ${8 + d * 14}px"`;
+  return (
+    dirs
+      .map((dir) => {
+        const collapsed = state.collapsedDirs.has(dir.path);
+        const open = countOpen(dir);
+        return `<button class="side-item dir" data-action="toggle-dir" data-dir="${esc(dir.path)}" ${pad(depth)} title="${esc(dir.path)}">
+            <span class="chev">${collapsed ? '▸' : '▾'}</span><span class="name">${esc(dir.name)}</span>
+            ${open && collapsed ? `<span class="count open">${open}</span>` : ''}</button>` +
+          (collapsed ? '' : renderTreeNode(dir, depth + 1));
+      })
+      .join('') +
+    files
+      .map((entry) => {
+        const { path, diff, threads } = entry;
+        const open = threads.filter((t) => t.status !== 'resolved').length;
+        const { add, del } = diff ? lineStats(diff) : { add: 0, del: 0 };
+        return `<button class="side-item file-item ${isViewed(entry) ? 'viewed' : ''}" data-action="jump" data-file="${esc(path)}" ${pad(depth)} title="${esc(path)}">
+            <span class="chev"></span><span class="name">${esc(basename(path))}</span>
+            ${open ? `<span class="count open">${open}</span>` : ''}
+            ${add ? `<span class="stat-add">+${add}</span>` : ''}${del ? `<span class="stat-del">−${del}</span>` : ''}</button>`;
+      })
+      .join('')
+  );
+}
+
+function countOpen(dir) {
+  let n = dir.files.reduce((sum, f) => sum + f.threads.filter((t) => t.status !== 'resolved').length, 0);
+  for (const child of dir.dirs.values()) n += countOpen(child);
+  return n;
+}
+
+/** A file counts as viewed until its diff changes after being marked. */
+function isViewed({ path, diff }) {
+  return !!diff && state.viewed[`${state.repoId}:${path}`] === fingerprint(diff);
+}
+
+function isCollapsed(entry) {
+  return isViewed(entry) ? !state.openedFiles.has(entry.path) : state.collapsedFiles.has(entry.path);
+}
+
+// Diffs above this many lines start unrendered behind a "Load diff" button, as on GitHub.
+const LARGE_DIFF_LINES = 1500;
+
+// Diff objects are replaced (never mutated) when the server reports a change,
+// so per-object caches stay valid for as long as the object lives.
+const fingerprints = new WeakMap();
+function fingerprint(diff) {
+  let fp = fingerprints.get(diff);
+  if (fp === undefined) {
+    let h = 0;
+    const text = JSON.stringify(diff.hunks);
+    for (let i = 0; i < text.length; i++) h = (Math.imul(h, 31) + text.charCodeAt(i)) | 0;
+    fp = String(h);
+    fingerprints.set(diff, fp);
+  }
+  return fp;
+}
+
+function lineCount(diff) {
+  return diff.hunks.reduce((n, h) => n + h.lines.length + 1, 0);
+}
+
+/** Height hint for offscreen sections, so the scrollbar and fast scrolling stay steady before a file is painted. */
+function estimateHeight(entry, collapsed) {
+  if (collapsed) return 40;
+  const lines = entry.diff && !entry.diff.binary ? lineCount(entry.diff) : 0;
+  const rendered = lines > LARGE_DIFF_LINES && !state.loadedFiles.has(entry.path) && entry.threads.length === 0 ? 2 : lines;
+  return 40 + rendered * 20 + entry.threads.length * 180;
+}
+
+function setViewed(path, viewed) {
+  const entry = fileEntries().find((f) => f.path === path);
+  if (!entry?.diff) return;
+  const key = `${state.repoId}:${path}`;
+  if (viewed) state.viewed[key] = fingerprint(entry.diff);
+  else delete state.viewed[key];
+  state.openedFiles.delete(path);
+  state.collapsedFiles.delete(path);
+  storageSet('revu.viewed', JSON.stringify(state.viewed));
+}
+
+// Rendered file sections by path. A section is rebuilt only when its render key
+// changes, so a click re-renders one file instead of the whole diff.
+const fileCache = new Map();
+let renderedView = '';
 
 function renderMain() {
   const main = $('#main');
   if (!state.repoId) {
     main.innerHTML = `<p class="empty">No git repositories found under the served directories.</p>`;
+    fileCache.clear();
     return;
   }
   if (!state.data) return;
+  const view = `${state.repoId}:${state.mode}`;
+  if (view !== renderedView || !$('#file-list')) {
+    main.innerHTML = '<div id="main-head"></div><div id="file-list"></div>';
+    fileCache.clear();
+    renderedView = view;
+  }
+
   const files = fileEntries();
+  const hidden = permissionOnlyCount();
   const reviews = state.data.reviews.filter((r) => r.state === 'submitted' && (r.summary || r.verdict !== 'comment'));
   const reviewBar = reviews.length
     ? `<div class="reviews-bar">${reviews
@@ -217,31 +373,113 @@ function renderMain() {
         )
         .join('')}</div>`
     : '';
-  main.innerHTML =
-    reviewBar +
-    (files.length
-      ? files.map(renderFile).join('')
-      : `<p class="empty">No ${state.mode === 'head' ? 'uncommitted' : 'unstaged'} changes in this worktree.</p>`);
+  const hiddenNote = hidden ? ` · ${hidden} file${hidden === 1 ? '' : 's'} with only permission changes hidden` : '';
+  const toolbar =
+    files.length || hidden
+      ? `<div class="toolbar"><span class="hint">${files.length} file${files.length === 1 ? '' : 's'}${hiddenNote}</span><span class="grow"></span>
+        ${files.length ? `<button class="btn small" data-action="expand-all">Expand all</button>
+        <button class="btn small" data-action="collapse-all">Collapse all</button>` : ''}</div>`
+      : '';
+  const head = reviewBar + toolbar;
+  if ($('#main-head').innerHTML !== head) $('#main-head').innerHTML = head;
+
+  const list = $('#file-list');
+  if (files.length === 0) {
+    const what = hidden ? 'Only permission changes' : `No ${state.mode === 'head' ? 'uncommitted' : 'unstaged'} changes`;
+    list.innerHTML = `<p class="empty">${what} in this worktree.</p>`;
+    fileCache.clear();
+    return;
+  }
+  const wanted = files.map((entry) => {
+    const key = fileRenderKey(entry);
+    let hit = fileCache.get(entry.path);
+    if (!hit || hit.key !== key) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = renderFile(entry).trim();
+      const el = tpl.content.firstElementChild;
+      if (hit?.el.isConnected) hit.el.replaceWith(el);
+      hit = { key, el };
+      fileCache.set(entry.path, hit);
+    }
+    return hit.el;
+  });
+  const keep = new Set(wanted);
+  for (const child of [...list.children]) if (!keep.has(child)) child.remove();
+  for (const path of fileCache.keys()) if (!files.some((f) => f.path === path)) fileCache.delete(path);
+  let prev = null;
+  for (const el of wanted) {
+    const next = prev ? prev.nextSibling : list.firstChild;
+    if (next !== el) list.insertBefore(el, next);
+    prev = el;
+  }
+}
+
+/** Everything a file section's HTML depends on; equal keys mean the existing section is reused. */
+function fileRenderKey(entry) {
+  const { path, diff, threads } = entry;
+  const ids = new Set(threads.map((t) => t.id));
+  const pick = (set) => [...set].filter((id) => ids.has(id));
+  const c = state.composer;
+  return JSON.stringify([
+    diff ? fingerprint(diff) : null,
+    threads,
+    isCollapsed(entry),
+    isViewed(entry),
+    state.loadedFiles.has(path),
+    c && c.file === path ? [c.line, c.side, [...state.suggesting]] : null,
+    pick(state.openReplies),
+    pick(state.expanded),
+    state.me?.name,
+  ]);
+}
+
+/** Files whose only change is the executable bit; vendored clones can have thousands. */
+function isPermissionOnly(diff) {
+  return diff.status === 'modified' && !diff.binary && diff.hunks.length === 0;
+}
+
+function permissionOnlyCount() {
+  return state.data.files.filter(isPermissionOnly).length;
 }
 
 /** Files with a diff, plus files that only have threads left (e.g. after a commit). */
 function fileEntries() {
   const { files, threads } = state.data;
   const byFile = groupBy(threads, (t) => t.file);
-  const entries = files.map((diff) => ({ path: diff.path, diff, threads: byFile.get(diff.path) ?? [] }));
+  const entries = files
+    .filter((diff) => !isPermissionOnly(diff) || byFile.has(diff.path))
+    .map((diff) => ({ path: diff.path, diff, threads: byFile.get(diff.path) ?? [] }));
   for (const [path, ts] of byFile) {
     if (!files.some((f) => f.path === path) && ts.some((t) => t.status !== 'resolved')) entries.push({ path, diff: null, threads: ts });
   }
-  return entries;
+  // Same order as the sidebar tree: directories before files at every level.
+  return entries.sort((a, b) => treeCompare(a.path, b.path));
 }
 
-function renderFile({ path, diff, threads }) {
-  const collapsed = state.collapsedFiles.has(path);
+function treeCompare(a, b) {
+  const pa = a.split('/');
+  const pb = b.split('/');
+  for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+    const aIsDir = i < pa.length - 1;
+    const bIsDir = i < pb.length - 1;
+    if (aIsDir !== bIsDir) return aIsDir ? -1 : 1;
+    if (pa[i] !== pb[i]) return pa[i].localeCompare(pb[i]);
+  }
+  return pa.length - pb.length;
+}
+
+function renderFile(entry) {
+  const { path, diff, threads } = entry;
+  const collapsed = isCollapsed(entry);
+  const viewed = isViewed(entry);
   const placed = new Set();
   let body = '';
   if (!collapsed) {
+    const lines = diff ? lineCount(diff) : 0;
     if (diff && diff.binary) body = `<div class="note">Binary or too large to display.</div>`;
-    else if (diff) body = renderTable(path, diff, threads, placed);
+    else if (diff && lines > LARGE_DIFF_LINES && !state.loadedFiles.has(path) && threads.length === 0) {
+      body = `<div class="note load"><button class="btn small" data-action="load-file" data-file="${esc(path)}">Load diff</button> ${lines.toLocaleString()} lines; large diffs are not rendered by default.</div>`;
+    } else if (diff) body = renderTable(path, diff, threads, placed);
     const loose = threads.filter((t) => !placed.has(t.id));
     if (loose.length) {
       body =
@@ -252,12 +490,13 @@ function renderFile({ path, diff, threads }) {
   }
   const { add, del } = diff ? lineStats(diff) : { add: 0, del: 0 };
   return `
-    <section class="file ${collapsed ? 'collapsed' : ''}" id="file-${cssId(path)}">
-      <div class="file-head">
-        <button class="icon-btn" data-action="collapse" data-file="${esc(path)}" title="Collapse">${collapsed ? '▸' : '▾'}</button>
+    <section class="file ${collapsed ? 'collapsed' : ''}" id="file-${cssId(path)}" data-anchor="${esc(path)}" style="contain-intrinsic-size: auto ${estimateHeight(entry, collapsed)}px">
+      <div class="file-head" data-action="collapse" data-file="${esc(path)}" title="${collapsed ? 'Expand' : 'Collapse'}">
+        <span class="chev">${collapsed ? '▸' : '▾'}</span>
         <span class="path">${esc(path)}${diff?.oldPath ? ` <span class="hint">← ${esc(diff.oldPath)}</span>` : ''}</span>
         ${diff ? `<span class="badge">${esc(diff.status)}</span>` : `<span class="badge">no changes</span>`}
         ${add ? `<span class="stat-add">+${add}</span>` : ''}${del ? `<span class="stat-del">−${del}</span>` : ''}
+        ${diff ? `<label class="viewed-box ${viewed ? 'on' : ''}" data-action="viewed" data-file="${esc(path)}"><input type="checkbox" ${viewed ? 'checked' : ''} tabindex="-1"/> Viewed</label>` : ''}
       </div>
       ${body}
     </section>`;
@@ -271,7 +510,7 @@ function renderTable(path, diff, threads, placed) {
     for (const l of hunk.lines) {
       const side = l.kind === 'del' ? 'old' : 'new';
       const line = side === 'old' ? l.oldLine : l.newLine;
-      rows.push(`<tr class="line ${l.kind}">
+      rows.push(`<tr class="line ${l.kind}" data-anchor="${esc(`${path}|${side}|${line}`)}">
         <td class="num">${l.oldLine ?? ''}</td>
         <td class="num">${l.newLine ?? ''}<button class="add-btn" data-action="compose" data-file="${esc(path)}" data-line="${line}" data-side="${side}" title="Comment on this line">+</button></td>
         <td class="code">${highlight(l.text, lang)}</td></tr>`);
@@ -295,7 +534,7 @@ function renderComposer(lineText) {
   const pending = state.data.pendingReview;
   return `
     <div class="composer">
-      <textarea data-draft="${esc(key)}" placeholder="Leave a comment" data-autofocus>${esc(state.drafts[key] ?? '')}</textarea>
+      <textarea data-draft="${esc(key)}" placeholder="Leave a comment">${esc(state.drafts[key] ?? '')}</textarea>
       ${
         suggesting
           ? `<div class="hint">Suggested replacement for line ${c.line}:</div>
@@ -321,7 +560,7 @@ function renderThread(t, { showSnippet = false } = {}) {
     (t.location.outdated ? `<span class="pill outdated">outdated</span>` : '');
   const where = t.location.line ? `line ${t.location.line}` : 'line removed';
   if (folded) {
-    return `<div class="thread folded" data-action="expand" data-thread="${t.id}">
+    return `<div class="thread folded" data-action="expand" data-thread="${t.id}" data-anchor="${t.id}">
       <div class="thread-head">${pills}<span class="grow"><b>${esc(first.author)}</b>: ${esc(first.body)}</span><span>${t.id} · resolved by ${esc(t.resolvedBy ?? '?')} · show</span></div></div>`;
   }
 
@@ -358,7 +597,7 @@ function renderThread(t, { showSnippet = false } = {}) {
   const reply = t.pending
     ? `<div class="hint">Pending: visible to others once you submit your review.</div><div class="row">${statusButtons}</div>`
     : replying
-      ? `<textarea data-draft="${esc(key)}" placeholder="Reply" data-autofocus>${esc(state.drafts[key] ?? '')}</textarea>
+      ? `<textarea data-draft="${esc(key)}" placeholder="Reply">${esc(state.drafts[key] ?? '')}</textarea>
          <div class="row">${statusButtons}<span class="grow"></span>
            ${!isAuthor && t.status === 'open' ? `<label class="check"><input type="checkbox" data-draft="${esc(key)}:addressed" ${state.drafts[`${key}:addressed`] ? 'checked' : ''}/> Mark addressed</label>` : ''}
            <button class="btn" data-action="reply-cancel" data-thread="${t.id}">Cancel</button>
@@ -366,7 +605,7 @@ function renderThread(t, { showSnippet = false } = {}) {
       : `<button class="reply-stub" data-action="reply-open" data-thread="${t.id}">Reply…</button><div class="row">${statusButtons}</div>`;
 
   return `
-    <div class="thread" id="thread-${t.id}">
+    <div class="thread" id="thread-${t.id}" data-anchor="${t.id}">
       <div class="thread-head">${pills}<span class="grow">${t.id} · ${where}${t.reviewId ? ` · ${t.reviewId}` : ''}</span></div>
       ${snippet}${messages}
       <div class="thread-foot">${reply}</div>
@@ -387,6 +626,7 @@ function renderSuggestion(t, m, lineText) {
 // ---------- events ----------
 
 document.addEventListener('click', async (e) => {
+  lastClicked = e.target;
   const el = e.target.closest('[data-action]');
   if (!el) {
     if (state.reviewOpen && !e.target.closest('.popover')) {
@@ -400,6 +640,10 @@ document.addEventListener('click', async (e) => {
     case 'repo':
       state.repoId = d.repo;
       state.composer = null;
+      state.collapsedFiles.clear();
+      state.openedFiles.clear();
+      state.collapsedDirs.clear();
+      state.loadedFiles.clear();
       location.hash = `repo=${encodeURIComponent(d.repo)}`;
       await refresh({ repos: false });
       $('#main').scrollTop = 0;
@@ -411,16 +655,48 @@ document.addEventListener('click', async (e) => {
       break;
     case 'jump':
       state.collapsedFiles.delete(d.file);
+      state.openedFiles.add(d.file);
       render();
       document.getElementById(`file-${cssId(d.file)}`)?.scrollIntoView({ block: 'start' });
       break;
-    case 'collapse':
-      state.collapsedFiles.has(d.file) ? state.collapsedFiles.delete(d.file) : state.collapsedFiles.add(d.file);
+    case 'collapse': {
+      const entry = fileEntries().find((f) => f.path === d.file);
+      const set = entry && isViewed(entry) ? state.openedFiles : state.collapsedFiles;
+      set.has(d.file) ? set.delete(d.file) : set.add(d.file);
       render();
+      break;
+    }
+    case 'viewed': {
+      e.preventDefault();
+      const entry = fileEntries().find((f) => f.path === d.file);
+      const nowViewed = !isViewed(entry);
+      setViewed(d.file, nowViewed);
+      render();
+      // Marking a file viewed collapses it; keep its header in view instead of jumping past it.
+      if (nowViewed) document.getElementById(`file-${cssId(d.file)}`)?.scrollIntoView({ block: 'nearest' });
+      break;
+    }
+    case 'load-file':
+      state.loadedFiles.add(d.file);
+      render();
+      break;
+    case 'collapse-all':
+      for (const f of fileEntries()) state.collapsedFiles.add(f.path);
+      state.openedFiles.clear();
+      render();
+      break;
+    case 'expand-all':
+      state.collapsedFiles.clear();
+      for (const f of fileEntries()) state.openedFiles.add(f.path);
+      render();
+      break;
+    case 'toggle-dir':
+      state.collapsedDirs.has(d.dir) ? state.collapsedDirs.delete(d.dir) : state.collapsedDirs.add(d.dir);
+      renderSidebar();
       break;
     case 'compose':
       state.composer = { file: d.file, line: Number(d.line), side: d.side };
-      state.autofocus = true;
+      state.autofocus = `compose:${d.file}:${d.side}:${d.line}`;
       render();
       break;
     case 'compose-cancel':
@@ -459,7 +735,7 @@ document.addEventListener('click', async (e) => {
     }
     case 'reply-open':
       state.openReplies.add(d.thread);
-      state.autofocus = true;
+      state.autofocus = `reply:${d.thread}`;
       render();
       break;
     case 'reply-cancel':
@@ -577,9 +853,9 @@ function restoreFocus(focus) {
   const target = focus
     ? [...document.querySelectorAll('[data-draft]')].find((el) => el.dataset.draft === focus.key && el.tagName === 'TEXTAREA')
     : state.autofocus
-      ? document.querySelector('[data-autofocus]')
+      ? [...document.querySelectorAll('textarea[data-draft]')].find((el) => el.dataset.draft === state.autofocus)
       : null;
-  state.autofocus = false;
+  state.autofocus = null;
   if (!target) return;
   target.focus({ preventScroll: true });
   if (focus) {
@@ -677,6 +953,14 @@ function toast(message) {
   el.hidden = false;
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => (el.hidden = true), 4000);
+}
+
+function readJson(raw) {
+  try {
+    return JSON.parse(raw ?? '{}') ?? {};
+  } catch {
+    return {};
+  }
 }
 
 function storageGet(key) {
