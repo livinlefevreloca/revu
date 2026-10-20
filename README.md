@@ -21,7 +21,7 @@ npm install
 npm link                                   # puts `revu` on PATH
 
 claude mcp add -s user revu -- revu mcp    # tools for every Claude Code session
-cp claude/commands/revu.md ~/.claude/commands/   # the /revu slash command
+mkdir -p ~/.claude/skills && cp -r claude/skills/revu ~/.claude/skills/   # the revu skill (also /revu)
 ```
 
 To have new review activity appear in Claude's context automatically, add the hook to
@@ -49,8 +49,9 @@ URL keeps working across restarts.
 - **Suggest change** attaches replacement text for the line; anyone can **Apply** it.
 - The page updates live as files or threads change.
 
-In Claude Code, run `/revu`, or just say "address the review". With the hook
-installed, Claude already has the new comments in context.
+In Claude Code, run `/revu`, or just say "address the review". The revu skill
+also covers asking Claude to review your changes ("review my unstaged changes").
+With the hook installed, Claude already has the new comments in context.
 
 To have Claude review your changes, start a session whose MCP server uses another
 name, so its comments are attributed separately:
