@@ -2,16 +2,34 @@ import { randomBytes } from 'node:crypto';
 import { type FSWatcher, watch } from 'node:fs';
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { type DiffMode, type Worktree, currentBranch, diffWorktree, discoverWorktrees, git } from './git.ts';
+import { loadConfig } from './config.ts';
+import {
+  GitHubError,
+  type PrList,
+  type PrListKind,
+  addPendingComment,
+  discardPendingReview,
+  getPullRequest,
+  listPullRequests,
+  parsePrRef,
+  postSingleComment,
+  replyToThread,
+  setThreadResolved,
+  startPendingReview,
+  submitPrReview,
+} from './github.ts';
 import { type Actor, ReviewError, STATUSES, type Status, Store, VERDICTS, type Verdict } from './store.ts';
 
 export interface ServeOptions {
   roots: string[];
   port: number;
+  /** Interface to listen on. Anything but loopback exposes revu to the network, guarded only by the token. */
+  host?: string;
   actor: Actor;
 }
 
@@ -25,6 +43,8 @@ const VENDOR_FILES: Record<string, string> = {
 const TOKEN_FILE = join(homedir(), '.config', 'revu', 'token');
 const MAX_BODY_BYTES = 1024 * 1024;
 const DEBOUNCE_MS = 250;
+// A PR list takes GitHub 15-20 seconds to build; reloads within this window reuse it.
+const PR_LIST_TTL_MS = 120_000;
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -39,6 +59,7 @@ const CONTENT_TYPES: Record<string, string> = {
  */
 export async function serve(opts: ServeOptions): Promise<void> {
   const token = await loadToken();
+  const loopback = ['127.0.0.1', 'localhost', '::1'].includes(opts.host ?? '127.0.0.1');
   let worktrees = await discoverWorktrees(opts.roots);
   const clients = new Set<ServerResponse>();
   const notify = debounced((repo: string) => {
@@ -62,6 +83,23 @@ export async function serve(opts: ServeOptions): Promise<void> {
     notify(repo);
   };
   let watchers = watchAll(worktrees, onChange);
+
+  // PR lists by kind, refetched after PR_LIST_TTL_MS, on request, or after revu writes to a PR.
+  const prLists = new Map<PrListKind, { at: number; list: Promise<PrList> }>();
+  const prList = (kind: PrListKind, refresh: boolean): Promise<PrList> => {
+    const hit = prLists.get(kind);
+    if (hit && !refresh && Date.now() - hit.at < PR_LIST_TTL_MS) return hit.list;
+    const entry = { at: Date.now(), list: loadConfig().then((config) => listPullRequests(kind, config)) };
+    entry.list.catch(() => prLists.get(kind) === entry && prLists.delete(kind));
+    prLists.set(kind, entry);
+    return entry.list;
+  };
+  /** Run a write against a PR, then drop cached lists so approval and activity show the change. */
+  const prWrite = async (fn: () => Promise<void>) => {
+    await fn();
+    prLists.clear();
+    return { ok: true };
+  };
 
   const byId = (id: unknown): Worktree => {
     const wt = worktrees.find((w) => w.id === id);
@@ -147,13 +185,65 @@ export async function serve(opts: ServeOptions): Promise<void> {
       await new Store(byId(b.repo)).deleteThread(opts.actor, str(b.threadId));
       return { ok: true };
     },
+
+    // ----- GitHub pull requests, through the gh CLI -----
+
+    'GET /api/prs': async (_req, url) => {
+      const kind = url.searchParams.get('kind') === 'review' ? 'review' : 'authored';
+      return prList(kind, url.searchParams.get('refresh') === '1');
+    },
+
+    'GET /api/pr': async (_req, url) => getPullRequest(parsePrRef(url.searchParams.get('pr') ?? '')),
+
+    'POST /api/pr/comment': async (req) => {
+      const b = await body(req);
+      const ref = parsePrRef(str(b.pr));
+      const comment = {
+        file: str(b.file),
+        line: num(b.line),
+        side: b.side === 'old' ? ('old' as const) : ('new' as const),
+        body: str(b.body),
+        suggestion: str(b.suggestion, true),
+      };
+      if (!comment.body.trim()) throw new HttpError(400, 'comment body is empty');
+      if (!b.startReview && !b.reviewId) return prWrite(() => postSingleComment(ref, comment));
+      return prWrite(async () => {
+        const reviewId = str(b.reviewId, true) ?? (await startPendingReview(ref));
+        await addPendingComment(reviewId, comment);
+      });
+    },
+
+    'POST /api/pr/review/submit': async (req) => {
+      const b = await body(req);
+      const verdict = oneOf<Verdict>(b.verdict, VERDICTS);
+      return prWrite(() => submitPrReview(parsePrRef(str(b.pr)), str(b.reviewId, true), verdict, str(b.summary, true) ?? ''));
+    },
+
+    'POST /api/pr/review/discard': async (req) => {
+      const b = await body(req);
+      return prWrite(() => discardPendingReview(str(b.reviewId)));
+    },
+
+    'POST /api/pr/reply': async (req) => {
+      const b = await body(req);
+      const text = str(b.body).trim();
+      if (!text) throw new HttpError(400, 'reply body is empty');
+      return prWrite(() => replyToThread(str(b.threadId), text));
+    },
+
+    'POST /api/pr/status': async (req) => {
+      const b = await body(req);
+      const status = oneOf<Status>(b.status, ['open', 'resolved']);
+      return prWrite(() => setThreadResolved(str(b.threadId), status === 'resolved'));
+    },
   };
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     try {
-      // Reject other Host headers so a malicious page cannot reach us through DNS rebinding.
-      if (!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? '')) throw new HttpError(403, 'bad host');
+      // On loopback, reject other Host headers so a malicious page cannot reach us through DNS
+      // rebinding. Listening on the network means other names are expected; the token still guards the API.
+      if (loopback && !/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? '')) throw new HttpError(403, 'bad host');
 
       if (!url.pathname.startsWith('/api/')) return await serveStatic(url.pathname, res);
 
@@ -178,6 +268,7 @@ export async function serve(opts: ServeOptions): Promise<void> {
     } catch (err) {
       if (err instanceof HttpError) sendJson(res, err.status, { error: err.message });
       else if (err instanceof ReviewError) sendJson(res, 400, { error: err.message });
+      else if (err instanceof GitHubError) sendJson(res, 502, { error: `GitHub: ${err.message}` });
       else {
         console.error(err);
         sendJson(res, 500, { error: (err as Error).message });
@@ -185,10 +276,23 @@ export async function serve(opts: ServeOptions): Promise<void> {
     }
   });
 
-  await new Promise<void>((resolve) => server.listen(opts.port, '127.0.0.1', resolve));
+  const host = opts.host ?? '127.0.0.1';
+  await new Promise<void>((resolve) => server.listen(opts.port, host, resolve));
   const port = (server.address() as { port: number }).port;
   console.log(`revu: watching ${worktrees.length} worktree(s) as ${opts.actor.name}`);
   console.log(`revu: http://127.0.0.1:${port}/?token=${token}`);
+  if (!loopback) {
+    for (const addr of lanAddresses()) console.log(`revu: http://${addr}:${port}/?token=${token}`);
+    console.log('revu: listening on the network over plain HTTP; anyone with the token can read these repos and act on GitHub as you');
+  }
+}
+
+/** IPv4 addresses of this machine's non-internal interfaces, for printing reachable URLs. */
+function lanAddresses(): string[] {
+  return Object.values(networkInterfaces())
+    .flat()
+    .filter((a) => a && a.family === 'IPv4' && !a.internal)
+    .map((a) => a!.address);
 }
 
 async function repoSummary(wt: Worktree, actor: Actor) {

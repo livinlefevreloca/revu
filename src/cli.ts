@@ -9,7 +9,9 @@ import { type Actor, ReviewError, STATUSES, type Status, Store } from './store.t
 
 const USAGE = `revu: review uncommitted changes in a browser and hand the threads to Claude
 
-  revu serve [dir...] [--port 7707] [--as <name>]   web UI for every repo under the dirs (default: .)
+  revu serve [dir...] [--port 7707] [--host 127.0.0.1] [--as <name>]
+                                                     web UI for every repo under the dirs (default: .);
+                                                     --host 0.0.0.0 makes it reachable from other machines
   revu mcp [--as claude]                             stdio MCP server for Claude Code
   revu hook [--as claude]                            UserPromptSubmit hook: print unseen review activity
   revu show [--all]                                  print open threads for this worktree
@@ -30,6 +32,7 @@ export async function main(argv: string[]): Promise<number> {
       as: { type: 'string' },
       human: { type: 'boolean' },
       port: { type: 'string', default: '7707' },
+      host: { type: 'string', default: '127.0.0.1' },
       mode: { type: 'string' },
       all: { type: 'boolean' },
       peek: { type: 'boolean' },
@@ -48,6 +51,7 @@ export async function main(argv: string[]): Promise<number> {
     await serve({
       roots: args.length ? args : [process.cwd()],
       port: Number(values.port),
+      host: values.host,
       actor: { name: values.as ?? userInfo().username, kind: 'human' },
     });
     return -1;

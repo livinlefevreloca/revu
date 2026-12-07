@@ -7,10 +7,23 @@ const params = new URLSearchParams(location.search);
 const token = params.get('token') ?? '';
 
 const state = {
+  /** "prs" (the pull request dashboard), "pr" (one pull request) or "local" (a worktree's uncommitted changes). */
+  view: 'prs',
   me: null,
   repos: [],
   repoFilter: '',
-  repoId: new URLSearchParams(location.hash.slice(1)).get('repo'),
+  repoId: null,
+  /** The open pull request as "owner/repo/number". */
+  prRef: null,
+  /** Dashboard: which list, the loaded lists by kind, and how they are arranged. */
+  prKind: storageGet('revu.prKind') === 'review' ? 'review' : 'authored',
+  prLists: {},
+  prError: null,
+  prFilter: '',
+  /** Review list only: "all", "migration" or "replication". */
+  prTag: storageGet('revu.prTag') ?? 'all',
+  prSort: readJson(storageGet('revu.prSort')).key ? readJson(storageGet('revu.prSort')) : { key: 'activity', dir: 'desc' },
+  prGroup: storageGet('revu.prGroup') !== 'off',
   mode: storageGet('revu.mode') ?? 'unstaged',
   data: null,
   /** Open line composer: { file, line, side }. */
@@ -69,14 +82,23 @@ async function loadRepos() {
   return true;
 }
 
-/** Load the selected repo's diff; resolves true when it changed and is still the latest request. */
+/**
+ * Load the selected repo's diff, or in PR view the pull request (same shape: files,
+ * threads, reviews, pendingReview). Resolves true when it changed and is still the latest request.
+ */
 async function loadDiff() {
   const seq = ++diffSeq;
-  if (!state.repoId) {
+  if (state.view === 'prs') return false;
+  const target = state.view === 'pr' ? state.prRef : state.repoId;
+  if (!target) {
     state.data = null;
     return true;
   }
-  const json = await api(`/api/diff?repo=${encodeURIComponent(state.repoId)}&mode=${state.mode}`);
+  const json = await api(
+    state.view === 'pr'
+      ? `/api/pr?pr=${encodeURIComponent(state.prRef)}`
+      : `/api/diff?repo=${encodeURIComponent(state.repoId)}&mode=${state.mode}`,
+  );
   // A newer request (repo or mode switch) superseded this one while it was in flight.
   if (seq !== diffSeq) return false;
   const raw = JSON.stringify(json);
@@ -84,6 +106,35 @@ async function loadDiff() {
   lastDiff = raw;
   state.data = json;
   return true;
+}
+
+/** Load a dashboard list. GitHub search is slow, so the server caches it for a minute unless forced. */
+async function loadPrs({ force = false } = {}) {
+  const kind = state.prKind;
+  state.prLoading = true;
+  if (state.view === 'prs') renderMain();
+  try {
+    state.prLists[kind] = await api(`/api/prs?kind=${kind}${force ? '&refresh=1' : ''}`);
+    state.prError = null;
+  } catch (err) {
+    state.prError = err.message;
+  } finally {
+    state.prLoading = false;
+  }
+  if (state.view === 'prs') renderMain();
+  else if (state.view === 'pr') renderSidebar();
+}
+
+const inPr = () => state.view === 'pr';
+
+/** Which repo or pull request a mutation targets. */
+function target() {
+  return inPr() ? { pr: state.prRef } : { repo: state.repoId };
+}
+
+/** Local endpoints write to revu's store; their /api/pr/ twins write to GitHub. */
+function endpoint(path) {
+  return inPr() ? path.replace('/api/', '/api/pr/') : path;
 }
 
 /**
@@ -94,10 +145,14 @@ async function refresh({ repos = true, diff = true } = {}) {
   try {
     await Promise.all([
       diff && loadDiff().then((changed) => changed && render()),
-      repos && loadRepos().then((changed) => changed && renderChrome()),
+      repos && state.view === 'local' && loadRepos().then((changed) => changed && renderChrome()),
     ]);
   } catch (err) {
     toast(err.message);
+    if (!state.data && state.view !== 'prs') {
+      state.loadError = err.message;
+      renderMain();
+    }
   }
 }
 
@@ -105,16 +160,19 @@ async function refresh({ repos = true, diff = true } = {}) {
 async function act(path, body, after) {
   if (state.busy) return;
   state.busy = true;
+  if (inPr()) toast('Posting to GitHub…');
   try {
-    await api(path, { repo: state.repoId, ...body });
+    await api(endpoint(path), { ...target(), ...body });
     after?.();
     render();
     await refresh();
   } catch (err) {
     toast(err.message);
+    return;
   } finally {
     state.busy = false;
   }
+  if (inPr()) toast('Posted to GitHub');
 }
 
 // ---------- rendering ----------
@@ -165,33 +223,50 @@ function renderChrome() {
 }
 
 function renderTopbar() {
+  const tab = state.view === 'local' ? 'local' : 'prs';
+  document.querySelectorAll('[data-tab]').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
+  $('#layout').classList.toggle('full', state.view === 'prs');
+  $('#mode').hidden = state.view !== 'local';
+
   const repo = state.repos.find((r) => r.id === state.repoId);
-  $('#repo-title').innerHTML = repo
-    ? `<b>${esc(repo.name)}</b>${repo.branch ? ` · ${esc(repo.branch)}` : ''} <span class="hint">${esc(repo.path)}</span>`
-    : '';
+  const pr = inPr() ? state.data?.pr : null;
+  $('#repo-title').innerHTML =
+    state.view === 'local' && repo
+      ? `<b>${esc(repo.name)}</b>${repo.branch ? ` · ${esc(repo.branch)}` : ''} <span class="hint">${esc(repo.path)}</span>`
+      : pr
+        ? `<b>${esc(pr.repo)}#${pr.number}</b> · ${esc(pr.title)}`
+        : '';
   document.querySelectorAll('[data-action=mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === state.mode));
 
+  if (state.view === 'prs' || (inPr() && !state.data?.pr)) {
+    $('#review-slot').innerHTML = '';
+    return;
+  }
   const pending = state.data?.pendingReview;
   const pendingCount = pending ? state.data.threads.filter((t) => t.reviewId === pending.id).length : 0;
   const label = pending ? `Finish review <span class="count">${pendingCount}</span>` : 'Review changes';
   $('#review-slot').innerHTML =
-    `<button class="btn ${pending ? 'primary' : ''}" data-action="review-toggle" ${state.repoId ? '' : 'disabled'}>${label} ▾</button>` +
+    `<button class="btn ${pending ? 'primary' : ''}" data-action="review-toggle" ${state.repoId || inPr() ? '' : 'disabled'}>${label} ▾</button>` +
     (state.reviewOpen ? reviewPopover(pending, pendingCount) : '');
 }
 
 function reviewPopover(pending, count) {
-  const verdict = state.drafts['review-verdict'] ?? 'comment';
-  const radio = (value, title, desc) => `
-    <label><input type="radio" name="verdict" value="${value}" data-draft="review-verdict" ${verdict === value ? 'checked' : ''}/>
+  // GitHub refuses approve and request-changes on your own pull request.
+  const ownPr = inPr() && state.data?.pr?.viewerDidAuthor;
+  const stored = state.drafts['review-verdict'] ?? 'comment';
+  const verdict = ownPr ? 'comment' : stored;
+  const radio = (value, title, desc, disabled = false) => `
+    <label class="${disabled ? 'disabled' : ''}"><input type="radio" name="verdict" value="${value}" data-draft="review-verdict" ${verdict === value ? 'checked' : ''} ${disabled ? 'disabled' : ''}/>
       <span>${title}<small>${desc}</small></span></label>`;
   return `
     <div class="popover">
       <h3>${pending ? `Finish your review (${count} pending comment${count === 1 ? '' : 's'})` : 'Review these changes'}</h3>
+      ${inPr() ? `<div class="hint">Submitting posts this review to GitHub.</div>` : ''}
       <textarea data-draft="review-summary" placeholder="Leave a summary (optional)">${esc(state.drafts['review-summary'] ?? '')}</textarea>
       <div class="verdicts">
         ${radio('comment', 'Comment', 'General feedback without a verdict.')}
-        ${radio('approve', 'Approve', 'Good to go.')}
-        ${radio('request_changes', 'Request changes', 'Feedback that must be addressed.')}
+        ${radio('approve', 'Approve', ownPr ? 'GitHub does not allow approving your own pull request.' : 'Good to go.', ownPr)}
+        ${radio('request_changes', 'Request changes', ownPr ? 'Not available on your own pull request.' : 'Feedback that must be addressed.', ownPr)}
       </div>
       <div class="row">
         ${pending ? `<button class="btn danger" data-action="review-discard">Discard review</button>` : ''}
@@ -203,9 +278,33 @@ function reviewPopover(pending, count) {
 }
 
 function renderSidebar() {
+  if (state.view === 'prs') return;
   const filter = state.repoFilter.toLowerCase();
+  $('#repo-filter').placeholder = inPr() ? 'Filter pull requests' : 'Filter repos';
+  $('#repos').innerHTML = inPr() ? renderPrSidebar(filter) : renderRepoList(filter);
+  renderFileTree();
+}
+
+/** The current dashboard list, so you can move between pull requests without going back. */
+function renderPrSidebar(filter) {
+  const items = (state.prLists[state.prKind]?.items ?? []).filter(
+    (p) => !filter || `${p.repo} ${p.title} ${p.number}`.toLowerCase().includes(filter),
+  );
+  return (
+    `<a class="side-item back" href="#prs">← All pull requests</a>` +
+    `<div class="section-label">${state.prKind === 'review' ? 'Review requested' : 'Your pull requests'}</div>` +
+    items
+      .map(
+        (p) => `<a class="side-item ${p.ref === state.prRef ? 'on' : ''}" href="#pr=${esc(p.ref)}" title="${esc(`${p.repo}#${p.number}: ${p.title}`)}">
+          <span class="name">${esc(p.title)} <span class="sub">${esc(p.repo.split('/')[1])}#${p.number}</span></span>${reviewDot(p.review)}</a>`,
+      )
+      .join('')
+  );
+}
+
+function renderRepoList(filter) {
   const repos = state.repos.filter((r) => !filter || r.name.toLowerCase().includes(filter) || (r.branch ?? '').toLowerCase().includes(filter));
-  $('#repos').innerHTML =
+  return (
     `<div class="section-label">Repositories</div>` +
     repos
       .map((r) => {
@@ -216,8 +315,11 @@ function renderSidebar() {
         return `<button class="side-item ${r.id === state.repoId ? 'on' : ''} ${r.changed || r.open ? '' : 'dim'}" data-action="repo" data-repo="${esc(r.id)}" title="${esc(r.path)}">
           <span class="name">${esc(r.name)} <span class="sub">${esc(r.branch ?? '')}</span></span>${counts}</button>`;
       })
-      .join('');
+      .join('')
+  );
+}
 
+function renderFileTree() {
   const files = state.data ? fileEntries() : [];
   const viewedCount = files.filter((f) => isViewed(f)).length;
   $('#files').innerHTML = files.length
@@ -292,7 +394,7 @@ function countOpen(dir) {
 
 /** A file counts as viewed until its diff changes after being marked. */
 function isViewed({ path, diff }) {
-  return !!diff && state.viewed[`${state.repoId}:${path}`] === fingerprint(diff);
+  return !!diff && state.viewed[`${scope()}:${path}`] === fingerprint(diff);
 }
 
 function isCollapsed(entry) {
@@ -332,7 +434,7 @@ function estimateHeight(entry, collapsed) {
 function setViewed(path, viewed) {
   const entry = fileEntries().find((f) => f.path === path);
   if (!entry?.diff) return;
-  const key = `${state.repoId}:${path}`;
+  const key = `${scope()}:${path}`;
   if (viewed) state.viewed[key] = fingerprint(entry.diff);
   else delete state.viewed[key];
   state.openedFiles.delete(path);
@@ -345,15 +447,31 @@ function setViewed(path, viewed) {
 const fileCache = new Map();
 let renderedView = '';
 
+/** What viewed-file marks and the rendered diff belong to: a worktree id or "pr:owner/repo/number". */
+function scope() {
+  return inPr() ? `pr:${state.prRef}` : state.repoId;
+}
+
 function renderMain() {
   const main = $('#main');
-  if (!state.repoId) {
+  if (state.view === 'prs') {
+    renderedView = 'prs';
+    fileCache.clear();
+    renderDashboard();
+    return;
+  }
+  if (state.view === 'local' && !state.repoId) {
     main.innerHTML = `<p class="empty">No git repositories found under the served directories.</p>`;
     fileCache.clear();
     return;
   }
-  if (!state.data) return;
-  const view = `${state.repoId}:${state.mode}`;
+  if (!state.data) {
+    main.innerHTML = state.loadError ? `<p class="empty">${esc(state.loadError)}</p>` : `<p class="empty">Loading…</p>`;
+    renderedView = '';
+    fileCache.clear();
+    return;
+  }
+  const view = `${scope()}:${state.mode}`;
   if (view !== renderedView || !$('#file-list')) {
     main.innerHTML = '<div id="main-head"></div><div id="file-list"></div>';
     fileCache.clear();
@@ -367,8 +485,8 @@ function renderMain() {
     ? `<div class="reviews-bar">${reviews
         .slice(-5)
         .map(
-          (r) => `<div class="review-card ${r.verdict}"><b>${esc(r.author)}</b> ${verdictText(r.verdict)} · <span class="hint">${esc(r.id)} · ${ago(r.submittedAt)}</span>${
-            r.summary ? `<div class="msg-body">${md(r.summary)}</div>` : ''
+          (r) => `<div class="review-card ${r.verdict}"><b>${esc(r.author)}</b> ${verdictText(r.verdict)} · <span class="hint">${inPr() ? '' : `${esc(r.id)} · `}${ago(r.submittedAt)}</span>${
+            r.summary ? reviewSummary(r.summary) : ''
           }</div>`,
         )
         .join('')}</div>`
@@ -380,13 +498,16 @@ function renderMain() {
         ${files.length ? `<button class="btn small" data-action="expand-all">Expand all</button>
         <button class="btn small" data-action="collapse-all">Collapse all</button>` : ''}</div>`
       : '';
-  const head = reviewBar + toolbar;
-  if ($('#main-head').innerHTML !== head) $('#main-head').innerHTML = head;
+  const head = (inPr() ? renderPrHeader(state.data.pr) : '') + reviewBar + toolbar;
+  if ($('#main-head').dataset.html !== head) {
+    $('#main-head').innerHTML = head;
+    $('#main-head').dataset.html = head;
+  }
 
   const list = $('#file-list');
   if (files.length === 0) {
     const what = hidden ? 'Only permission changes' : `No ${state.mode === 'head' ? 'uncommitted' : 'unstaged'} changes`;
-    list.innerHTML = `<p class="empty">${what} in this worktree.</p>`;
+    list.innerHTML = inPr() ? `<p class="empty">This pull request changes no files.</p>` : `<p class="empty">${what} in this worktree.</p>`;
     fileCache.clear();
     return;
   }
@@ -429,7 +550,7 @@ function fileRenderKey(entry) {
     c && c.file === path ? [c.line, c.side, [...state.suggesting]] : null,
     pick(state.openReplies),
     pick(state.expanded),
-    state.me?.name,
+    currentMe().name,
   ]);
 }
 
@@ -545,7 +666,10 @@ function renderComposer(lineText) {
         ${c.side === 'new' ? `<button class="btn" data-action="toggle-suggest" data-key="${esc(key)}">${suggesting ? 'Remove suggestion' : '± Suggest change'}</button>` : ''}
         <span class="grow"></span>
         <button class="btn" data-action="compose-cancel">Cancel</button>
-        <button class="btn" data-action="compose-submit" data-mode="single">Add single comment</button>
+        ${
+          // GitHub allows one pending review per person; while it exists, new comments join it.
+          inPr() && pending ? '' : `<button class="btn" data-action="compose-submit" data-mode="single" ${inPr() ? 'title="Posts to GitHub now"' : ''}>Add single comment</button>`
+        }
         <button class="btn primary" data-action="compose-submit" data-mode="review">${pending ? 'Add review comment' : 'Start a review'}</button>
       </div>
     </div>`;
@@ -559,17 +683,23 @@ function renderThread(t, { showSnippet = false } = {}) {
     (t.pending ? `<span class="pill pending">pending</span>` : '') +
     (t.location.outdated ? `<span class="pill outdated">outdated</span>` : '');
   const where = t.location.line ? `line ${t.location.line}` : 'line removed';
+  // GitHub node ids are long and meaningless to a reader; revu's own ids (t_0003) are worth showing.
+  const label = inPr() ? '' : `${t.id} · `;
   if (folded) {
     return `<div class="thread folded" data-action="expand" data-thread="${t.id}" data-anchor="${t.id}">
-      <div class="thread-head">${pills}<span class="grow"><b>${esc(first.author)}</b>: ${esc(first.body)}</span><span>${t.id} · resolved by ${esc(t.resolvedBy ?? '?')} · show</span></div></div>`;
+      <div class="thread-head">${pills}<span class="grow"><b>${esc(first.author)}</b>: ${esc(first.body)}</span><span>${label}resolved by ${esc(t.resolvedBy ?? '?')} · show</span></div></div>`;
   }
 
-  const lineText = t.snippet && t.location.line ? t.snippet.lines[t.location.line - t.snippet.start] : null;
+  const lineText = t.snippet && t.location.line
+    ? t.snippet.lines[t.location.line - t.snippet.start]
+    : inPr() && !t.location.outdated
+      ? t.anchor.text
+      : null;
   const messages = t.messages
     .map(
       (m) => `
       <div class="msg">
-        <div class="msg-head"><b>${esc(m.author)}</b>${m.authorKind === 'agent' ? '<span class="agent-tag">agent</span>' : ''} · ${ago(m.at)} · ${m.id}</div>
+        <div class="msg-head"><b>${esc(m.author)}</b>${m.authorKind === 'agent' ? `<span class="agent-tag">${inPr() ? 'bot' : 'agent'}</span>` : ''} · ${ago(m.at)}${inPr() ? '' : ` · ${m.id}`}</div>
         <div class="msg-body">${md(m.body)}</div>
         ${m.suggestion !== null ? renderSuggestion(t, m, lineText) : ''}
       </div>`,
@@ -581,10 +711,10 @@ function renderThread(t, { showSnippet = false } = {}) {
       ? `<div class="outdated-snippet">${t.location.outdated ? `Originally on line ${t.anchor.line}: ` : ''}${esc(t.anchor.text)}</div>`
       : '';
 
-  const me = state.me.name;
-  const isAuthor = t.author === me;
-  const canResolve = isAuthor || state.me.kind === 'human';
-  const statusButtons = [
+  const viewer = currentMe();
+  const isAuthor = t.author === viewer.name;
+  const canResolve = isAuthor || viewer.kind === 'human';
+  const statusButtons = inPr() ? prStatusButtons(t) : [
     t.status !== 'resolved' && canResolve ? `<button class="btn" data-action="status" data-thread="${t.id}" data-status="resolved">Resolve</button>` : '',
     t.status === 'open' && !isAuthor ? `<button class="btn" data-action="status" data-thread="${t.id}" data-status="addressed">Mark addressed</button>` : '',
     t.status !== 'open' ? `<button class="btn" data-action="status" data-thread="${t.id}" data-status="open">Reopen</button>` : '',
@@ -596,30 +726,277 @@ function renderThread(t, { showSnippet = false } = {}) {
   const replying = state.openReplies.has(t.id);
   const reply = t.pending
     ? `<div class="hint">Pending: visible to others once you submit your review.</div><div class="row">${statusButtons}</div>`
+    : inPr() && !t.viewerCanReply
+      ? `<div class="row">${statusButtons}</div>`
     : replying
-      ? `<textarea data-draft="${esc(key)}" placeholder="Reply">${esc(state.drafts[key] ?? '')}</textarea>
+      ? `<textarea data-draft="${esc(key)}" placeholder="${inPr() ? 'Reply (posts to GitHub now)' : 'Reply'}">${esc(state.drafts[key] ?? '')}</textarea>
          <div class="row">${statusButtons}<span class="grow"></span>
-           ${!isAuthor && t.status === 'open' ? `<label class="check"><input type="checkbox" data-draft="${esc(key)}:addressed" ${state.drafts[`${key}:addressed`] ? 'checked' : ''}/> Mark addressed</label>` : ''}
+           ${!inPr() && !isAuthor && t.status === 'open' ? `<label class="check"><input type="checkbox" data-draft="${esc(key)}:addressed" ${state.drafts[`${key}:addressed`] ? 'checked' : ''}/> Mark addressed</label>` : ''}
            <button class="btn" data-action="reply-cancel" data-thread="${t.id}">Cancel</button>
            <button class="btn primary" data-action="reply" data-thread="${t.id}">Reply</button></div>`
       : `<button class="reply-stub" data-action="reply-open" data-thread="${t.id}">Reply…</button><div class="row">${statusButtons}</div>`;
 
   return `
     <div class="thread" id="thread-${t.id}" data-anchor="${t.id}">
-      <div class="thread-head">${pills}<span class="grow">${t.id} · ${where}${t.reviewId ? ` · ${t.reviewId}` : ''}</span></div>
+      <div class="thread-head">${pills}<span class="grow">${label}${where}${t.reviewId && !inPr() ? ` · ${t.reviewId}` : ''}</span></div>
       ${snippet}${messages}
       <div class="thread-foot">${reply}</div>
     </div>`;
 }
 
+/** GitHub threads have no "addressed" state: only resolve and unresolve, as GitHub allows. */
+function prStatusButtons(t) {
+  return [
+    t.viewerCanResolve && t.status !== 'resolved' ? `<button class="btn" data-action="status" data-thread="${t.id}" data-status="resolved">Resolve conversation</button>` : '',
+    t.viewerCanUnresolve && t.status === 'resolved' ? `<button class="btn" data-action="status" data-thread="${t.id}" data-status="open">Unresolve</button>` : '',
+    t.status === 'resolved' ? `<button class="btn" data-action="expand" data-thread="${t.id}">Hide</button>` : '',
+  ].join('');
+}
+
+/** The identity threads are judged against: the GitHub login in PR view, revu's --as name otherwise. */
+function currentMe() {
+  return (inPr() ? state.data?.me : null) ?? state.me ?? { name: '', kind: 'human' };
+}
+
 function renderSuggestion(t, m, lineText) {
-  const canApply = t.anchor.side === 'new' && !t.location.outdated && t.location.line;
+  // Applying a suggestion on a pull request means committing to its branch; that stays on GitHub.
+  const canApply = !inPr() && t.anchor.side === 'new' && !t.location.outdated && t.location.line;
+  const note = inPr() ? '' : '<span class="hint">outdated</span>';
   return `
     <div class="suggestion">
       <div class="suggestion-head"><span>Suggested change</span>
-        ${canApply ? `<button class="btn blue" data-action="apply" data-thread="${t.id}" data-message="${m.id}">Apply suggestion</button>` : '<span class="hint">outdated</span>'}</div>
+        ${canApply ? `<button class="btn blue" data-action="apply" data-thread="${t.id}" data-message="${m.id}">Apply suggestion</button>` : note}</div>
       ${lineText !== null ? `<pre class="old">${esc(lineText)}</pre>` : ''}
       <pre class="new">${esc(m.suggestion)}</pre>
+    </div>`;
+}
+
+// ---------- pull request dashboard ----------
+
+const PR_KINDS = [
+  { kind: 'authored', label: 'Your pull requests' },
+  { kind: 'review', label: 'Review requested' },
+];
+
+const PR_TAGS = [
+  { tag: 'all', label: 'All', title: 'Every PR asking for your review, except code-gen' },
+  { tag: 'migration', label: 'Migrations', title: 'Changes a Django migration (migrations/NNNN_*.py)' },
+  {
+    tag: 'replication',
+    label: 'Replication',
+    title: 'Touches replication/ or albert_pgreplicator, is a hand-written Looker or dbt change, or asks codeowners-replication',
+  },
+];
+
+const PR_COLUMNS = [
+  { key: 'title', label: 'Pull request' },
+  { key: 'repo', label: 'Repository', ungrouped: true },
+  { key: 'created', label: 'Opened' },
+  { key: 'activity', label: 'Last activity' },
+  { key: 'review', label: 'Approval' },
+  { key: 'tagged', label: 'Tagged' },
+  { key: 'checks', label: 'Checks' },
+];
+
+// Higher sorts first when descending: approved, then waiting, then blocked.
+const REVIEW_RANK = { approved: 4, commented: 3, review_required: 2, none: 1, changes_requested: 0 };
+const CHECK_RANK = { success: 3, pending: 2, failure: 1, none: 0 };
+
+const PR_SORT_VALUES = {
+  title: (p) => p.title.toLowerCase(),
+  repo: (p) => p.repo.toLowerCase(),
+  created: (p) => p.createdAt,
+  activity: (p) => p.lastActivity.at,
+  review: (p) => REVIEW_RANK[p.review] * 100 + p.approvers.length,
+  tagged: (p) => p.requested.length,
+  checks: (p) => CHECK_RANK[p.checks ?? 'none'],
+};
+
+/** Toolbar built once so the filter box keeps focus; tabs, status and table update in place. */
+function renderDashboard() {
+  if (state.view !== 'prs') return;
+  if (!$('#dash')) {
+    $('#main').innerHTML = `
+      <div id="dash" class="dash">
+        <div class="dash-bar">
+          <div id="dash-tabs" class="seg"></div>
+          <div id="dash-tags" class="seg"></div>
+          <input id="pr-filter" class="filter" placeholder="Filter by title, repo, branch or person" autocomplete="off" />
+          <label class="check"><input type="checkbox" id="pr-group" data-action="pr-group" /> Group by repository</label>
+          <span class="grow"></span>
+          <span id="dash-status" class="hint"></span>
+          <button class="btn small" data-action="pr-refresh">Refresh</button>
+        </div>
+        <div id="dash-table"></div>
+      </div>`;
+    $('#pr-filter').value = state.prFilter;
+  }
+  const list = state.prLists[state.prKind];
+  $('#dash-tabs').innerHTML = PR_KINDS.map(({ kind, label }) => {
+    const total = state.prLists[kind]?.total;
+    return `<button class="${kind === state.prKind ? 'on' : ''}" data-action="pr-kind" data-kind="${kind}">${label}${total !== undefined ? ` <span class="count">${total}</span>` : ''}</button>`;
+  }).join('');
+  const reviewing = state.prKind === 'review';
+  $('#dash-tags').hidden = !reviewing || !list;
+  if (reviewing && list) {
+    const count = (tag) => list.items.filter((p) => tag === 'all' || p.tags.includes(tag)).length;
+    $('#dash-tags').innerHTML = PR_TAGS.map(
+      ({ tag, label, title }) =>
+        `<button class="${tag === state.prTag ? 'on' : ''}" data-action="pr-tag" data-tag="${tag}" title="${esc(title)}">${label} <span class="count">${count(tag)}</span></button>`,
+    ).join('');
+  }
+  $('#pr-group').checked = state.prGroup;
+  $('#dash-status').textContent = state.prLoading ? 'Loading from GitHub…' : list ? `Updated ${relTime(list.fetchedAt)}` : '';
+  $('#dash-table').innerHTML = !list
+    ? `<p class="empty">${state.prError ? esc(state.prError) : 'Loading pull requests from GitHub…'}</p>`
+    : prTable(list);
+}
+
+function prTable(list) {
+  const filter = state.prFilter.trim().toLowerCase();
+  const me = list.viewer;
+  const tag = list.kind === 'review' ? state.prTag : 'all';
+  const rows = list.items.filter(
+    (p) =>
+      (tag === 'all' || p.tags.includes(tag)) &&
+      (!filter ||
+      [p.title, p.repo, p.headRefName, `#${p.number}`, p.author, ...p.requested, ...p.reviewers.map((r) => r.login)]
+        .join(' ')
+        .toLowerCase()
+        .includes(filter)),
+  );
+  const reviewing = list.kind === 'review';
+  const codegen = list.codegen?.count
+    ? ` · ${list.codegen.count} code-gen PRs left out (<a href="${esc(list.codegen.url)}" target="_blank" rel="noopener">see them on GitHub ↗</a>)`
+    : '';
+  if (rows.length === 0) {
+    const why = list.items.length ? 'No pull requests match the filter.' : reviewing ? 'Nobody is waiting on your review.' : 'You have no open pull requests.';
+    return `<p class="empty">${why}</p>${codegen ? `<p class="hint dash-count">${codegen.slice(3)}</p>` : ''}`;
+  }
+
+  const { key, dir } = state.prSort;
+  const value = PR_SORT_VALUES[key] ?? PR_SORT_VALUES.activity;
+  const sign = dir === 'asc' ? 1 : -1;
+  rows.sort((a, b) => {
+    const va = value(a);
+    const vb = value(b);
+    return (va < vb ? -1 : va > vb ? 1 : 0) * sign || b.lastActivity.at.localeCompare(a.lastActivity.at);
+  });
+
+  const columns = PR_COLUMNS.filter((c) => !(c.ungrouped && state.prGroup));
+  const span = columns.length + (reviewing ? 1 : 0);
+  const head = `<tr>${columns
+    .map((c) => {
+      const on = c.key === key;
+      return `<th class="${on ? 'sorted' : ''}"><button data-action="pr-sort" data-key="${c.key}">${c.label}${on ? (dir === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>`;
+    })
+    .join('')}${reviewing ? '<th></th>' : ''}</tr>`;
+
+  let body;
+  if (state.prGroup) {
+    // Groups appear in the order of their best row, so "by repository, then by date" falls out of the sort.
+    body = [...groupBy(rows, (p) => p.repo)]
+      .map(
+        ([repo, prs]) =>
+          `<tr class="group"><td colspan="${span}"><b>${esc(repo)}</b> <span class="hint">${prs.length} open</span></td></tr>` +
+          prs.map((p) => prRow(p, { me, showRepo: false, reviewing })).join(''),
+      )
+      .join('');
+  } else {
+    body = rows.map((p) => prRow(p, { me, showRepo: true, reviewing })).join('');
+  }
+
+  const capped = list.total > list.items.length ? ` · showing the ${list.items.length} most recently updated of ${list.total}` : '';
+  const shown = rows.length === list.items.length ? `${rows.length} pull requests` : `${rows.length} of ${list.items.length} pull requests`;
+  return `<div class="hint dash-count">${shown}${capped}${codegen}</div>
+    <table class="prs"><thead>${head}</thead><tbody>${body}</tbody></table>`;
+}
+
+function prRow(p, { me, showRepo, reviewing }) {
+  const label = `${p.repo}#${p.number}`;
+  const stale = Date.now() - new Date(p.lastActivity.at).getTime() > 7 * 86400_000;
+  return `<tr class="pr-row">
+    <td class="pr-title">
+      <a href="#pr=${esc(p.ref)}">${esc(p.title)}</a>${p.isDraft ? ' <span class="badge">draft</span>' : ''}${p.tags.map((t) => ` <span class="tag ${t}">${t}</span>`).join('')}
+      <div class="hint">#${p.number}${reviewing ? ` by ${esc(person(p.author, me))}` : ''} · <span class="branch">${esc(p.headRefName)}</span> → ${esc(p.baseRefName)}
+        · <span class="stat-add">+${p.additions}</span> <span class="stat-del">−${p.deletions}</span>
+        · <a href="${esc(p.url)}" target="_blank" rel="noopener">GitHub ↗</a></div>
+    </td>
+    ${showRepo ? `<td class="repo-cell">${esc(p.repo.replace(/^[^/]+\//, ""))}<div class="hint">${esc(p.repo.split("/")[0])}</div></td>` : ''}
+    <td class="nowrap" title="${esc(fullDate(p.createdAt))}">${relTime(p.createdAt)}</td>
+    <td class="nowrap ${stale ? 'stale' : ''}" title="${esc(fullDate(p.lastActivity.at))}">${relTime(p.lastActivity.at)}
+      <div class="hint">${esc(person(p.lastActivity.actor, me))} ${esc(p.lastActivity.what)}</div></td>
+    <td class="nowrap">${reviewCell(p, me)}</td>
+    <td>${taggedCell(p, me)}</td>
+    <td class="nowrap">${checksCell(p.checks)}</td>
+    ${reviewing ? `<td><button class="btn small" data-action="pr-approve" data-pr="${esc(p.ref)}" data-label="${esc(label)}">Approve</button></td>` : ''}
+  </tr>`;
+}
+
+const REVIEW_LABELS = {
+  approved: '✓ Approved',
+  changes_requested: '✗ Changes requested',
+  review_required: 'Review required',
+  commented: 'Commented',
+  none: 'No reviews',
+};
+
+function reviewLabel(review) {
+  return `<span class="rv ${review}">${REVIEW_LABELS[review] ?? esc(review)}</span>`;
+}
+
+function reviewCell(p, me) {
+  const names = (list) => list.map((n) => person(n, me)).join(', ');
+  const count = p.approvers.length;
+  const by =
+    p.review === 'changes_requested' ? names(p.changesRequestedBy)
+    : count ? `${p.review === 'approved' ? '' : `${count} approval${count === 1 ? '' : 's'}: `}${names(p.approvers)}`
+    : p.review === 'commented' ? names(p.reviewers.map((r) => r.login))
+    : '';
+  return `${reviewLabel(p.review)}${by ? `<div class="hint">${esc(by)}</div>` : ''}`;
+}
+
+/** Reviewers asked for and still pending. Nobody asked and nobody reviewed means nobody will look. */
+function taggedCell(p, me) {
+  const tip = [
+    p.requested.length ? `Review requested: ${p.requested.join(', ')}` : 'No pending review requests',
+    p.assignees.length ? `Assignees: ${p.assignees.join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  if (!p.requested.length) {
+    return `<span class="${p.reviewers.length ? 'hint' : 'warn'}" title="${esc(tip)}">${p.reviewers.length ? '—' : 'Nobody'}</span>`;
+  }
+  return `<div class="chips" title="${esc(tip)}">${p.requested.map((r) => `<span class="chip ${r === me ? 'me' : ''} ${r.includes('/') ? 'team' : ''}">${esc(r.includes('/') ? r.split('/').pop() : person(r, me))}</span>`).join('')}</div>`;
+}
+
+function checksCell(checks) {
+  if (!checks) return '<span class="hint">—</span>';
+  const [icon, text] = { success: ['✓', 'Passing'], failure: ['✗', 'Failing'], pending: ['●', 'Running'] }[checks];
+  return `<span class="ck ${checks}">${icon} ${text}</span>`;
+}
+
+function reviewDot(review) {
+  return `<span class="dot ${review}" title="${esc(REVIEW_LABELS[review] ?? review)}"></span>`;
+}
+
+/** A login as the viewer reads it. */
+function person(login, me) {
+  if (!login) return 'someone';
+  return login === me ? 'you' : login;
+}
+
+function renderPrHeader(pr) {
+  const closed = pr.state !== 'OPEN' ? `<span class="badge">${esc(pr.state.toLowerCase())}</span> ` : '';
+  return `
+    <div class="pr-head">
+      <div class="row">
+        <h2 class="grow">${esc(pr.title)} <span class="hint">#${pr.number}</span></h2>
+        <a class="btn small" href="${esc(pr.url)}" target="_blank" rel="noopener">Open on GitHub ↗</a>
+      </div>
+      <div class="hint">${pr.isDraft ? '<span class="badge">draft</span> ' : ''}${closed}<b>${esc(pr.author ?? 'ghost')}</b> wants to merge
+        <code>${esc(pr.headRefName)}</code> into <code>${esc(pr.baseRefName)}</code> · ${esc(pr.repo)} · opened ${relTime(pr.createdAt)} · ${reviewLabel(pr.review)}</div>
+      ${pr.body.trim() ? `<details class="pr-body"><summary>Description</summary><div class="msg-body">${md(pr.body)}</div></details>` : ''}
     </div>`;
 }
 
@@ -637,16 +1014,51 @@ document.addEventListener('click', async (e) => {
   }
   const d = el.dataset;
   switch (d.action) {
+    case 'pr-kind':
+      state.prKind = d.kind;
+      storageSet('revu.prKind', d.kind);
+      location.hash = d.kind === 'review' ? 'prs=review' : 'prs';
+      break;
+    case 'pr-sort': {
+      const same = state.prSort.key === d.key;
+      // Dates start newest first; text columns start A to Z.
+      const firstDir = ['title', 'repo'].includes(d.key) ? 'asc' : 'desc';
+      state.prSort = { key: d.key, dir: same ? (state.prSort.dir === 'asc' ? 'desc' : 'asc') : firstDir };
+      storageSet('revu.prSort', JSON.stringify(state.prSort));
+      renderMain();
+      break;
+    }
+    case 'pr-tag':
+      state.prTag = d.tag;
+      storageSet('revu.prTag', d.tag);
+      renderDashboard();
+      break;
+    case 'pr-group':
+      state.prGroup = !state.prGroup;
+      storageSet('revu.prGroup', state.prGroup ? 'on' : 'off');
+      renderMain();
+      break;
+    case 'pr-refresh':
+      await loadPrs({ force: true });
+      break;
+    case 'pr-approve': {
+      e.preventDefault();
+      if (state.busy || !confirm(`Approve ${d.label} on GitHub?`)) return;
+      state.busy = true;
+      try {
+        toast('Approving on GitHub…');
+        await api('/api/pr/review/submit', { pr: d.pr, verdict: 'approve', summary: '' });
+        toast(`Approved ${d.label}`);
+        await loadPrs({ force: true });
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        state.busy = false;
+      }
+      break;
+    }
     case 'repo':
-      state.repoId = d.repo;
-      state.composer = null;
-      state.collapsedFiles.clear();
-      state.openedFiles.clear();
-      state.collapsedDirs.clear();
-      state.loadedFiles.clear();
       location.hash = `repo=${encodeURIComponent(d.repo)}`;
-      await refresh({ repos: false });
-      $('#main').scrollTop = 0;
       break;
     case 'mode':
       state.mode = d.mode;
@@ -782,12 +1194,13 @@ document.addEventListener('click', async (e) => {
 });
 
 async function submitReview() {
-  const verdict = state.drafts['review-verdict'] ?? 'comment';
+  const verdict = inPr() && state.data.pr.viewerDidAuthor ? 'comment' : (state.drafts['review-verdict'] ?? 'comment');
   const summary = state.drafts['review-summary'] ?? '';
-  let reviewId = state.data.pendingReview?.id;
+  let reviewId = state.data.pendingReview?.id ?? null;
   try {
-    // A review with only a summary or verdict has no pending review yet; start one to submit.
-    if (!reviewId) reviewId = (await api('/api/review/start', { repo: state.repoId })).id;
+    // A local review with only a summary or verdict has no pending review yet; start one to submit.
+    // GitHub takes a verdict-only review in one call, so PR mode sends no reviewId instead.
+    if (!reviewId && !inPr()) reviewId = (await api('/api/review/start', { repo: state.repoId })).id;
   } catch (err) {
     return toast(err.message);
   }
@@ -801,6 +1214,10 @@ async function submitReview() {
 document.addEventListener('input', (e) => {
   const key = e.target.dataset?.draft;
   if (key) state.drafts[key] = e.target.type === 'checkbox' ? e.target.checked : e.target.type === 'radio' ? e.target.value : e.target.value;
+  if (e.target.id === 'pr-filter') {
+    state.prFilter = e.target.value;
+    renderDashboard();
+  }
   if (e.target.id === 'repo-filter') {
     state.repoFilter = e.target.value;
     renderSidebar();
@@ -831,7 +1248,7 @@ function connect() {
   let reposTimer = null;
   es.onmessage = (msg) => {
     const { repo } = JSON.parse(msg.data);
-    if (repo === state.repoId) {
+    if (state.view === 'local' && repo === state.repoId) {
       clearTimeout(diffTimer);
       diffTimer = setTimeout(() => refresh({ repos: false }), 50);
     }
@@ -904,7 +1321,8 @@ function esc(s) {
 
 /** Minimal markdown: fenced code, inline code, bold, paragraphs. Everything is escaped first. */
 function md(text) {
-  const blocks = String(text).split(/```(?:\w*)\n?([\s\S]*?)```/g);
+  // GitHub hides HTML comments (bots use them as markers); so does revu.
+  const blocks = String(text).replace(/<!--[\s\S]*?-->/g, '').split(/```(?:\w*)\n?([\s\S]*?)```/g);
   return blocks
     .map((part, i) => {
       if (i % 2 === 1) return `<pre><code>${esc(part.replace(/\n$/, ''))}</code></pre>`;
@@ -937,6 +1355,32 @@ function ago(iso) {
   if (s < 3600) return `${Math.floor(s / 60)}m ago`;
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return new Date(iso).toLocaleDateString();
+}
+
+/** "3d ago", "5w ago": coarser than ago(), for ages measured in weeks. */
+function relTime(iso) {
+  if (!iso) return '';
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  const days = Math.floor(s / 86400);
+  if (days < 14) return `${days}d ago`;
+  if (days < 60) return `${Math.floor(days / 7)}w ago`;
+  if (days < 365) return `${Math.floor(days / 30)}mo ago`;
+  return `${Math.floor(days / 365)}y ago`;
+}
+
+function fullDate(iso) {
+  return iso ? new Date(iso).toLocaleString() : '';
+}
+
+/** A review summary; long ones (CI bots write pages) fold behind their first line. */
+function reviewSummary(text) {
+  const lines = text.trim().split('\n');
+  if (text.length < 600 && lines.length < 8) return `<div class="msg-body">${md(text)}</div>`;
+  const first = lines[0].replace(/^#+\s*/, '');
+  return `<details class="long-summary"><summary>${esc(first)}</summary><div class="msg-body">${md(text)}</div></details>`;
 }
 
 function verdictText(v) {
@@ -977,12 +1421,89 @@ function storageSet(key, value) {
   } catch {}
 }
 
+// ---------- routing ----------
+//   #prs, #prs=review     the pull request dashboard (the default)
+//   #pr=owner/repo/123    one pull request
+//   #local, #repo=<id>    uncommitted changes in a worktree
+
+function parseRoute() {
+  const raw = location.hash.slice(1);
+  const p = new URLSearchParams(raw);
+  if (p.get('pr')) return { view: 'pr', prRef: p.get('pr') };
+  if (p.get('repo')) return { view: 'local', repoId: p.get('repo') };
+  if (raw === 'local') return { view: 'local' };
+  if (p.has('prs')) return { view: 'prs', prKind: p.get('prs') === 'review' ? 'review' : 'authored' };
+  return { view: 'prs' };
+}
+
+/** Drop everything tied to the diff on screen, before showing a different repo or pull request. */
+function resetDiffState() {
+  state.data = null;
+  state.loadError = null;
+  lastDiff = '';
+  state.composer = null;
+  state.reviewOpen = false;
+  state.collapsedFiles.clear();
+  state.openedFiles.clear();
+  state.collapsedDirs.clear();
+  state.loadedFiles.clear();
+  $('#main').scrollTop = 0;
+}
+
+async function applyRoute() {
+  const r = parseRoute();
+  const changed =
+    r.view !== state.view ||
+    (r.view === 'pr' && r.prRef !== state.prRef) ||
+    (r.view === 'local' && r.repoId && r.repoId !== state.repoId);
+  state.view = r.view;
+  if (r.prRef) state.prRef = r.prRef;
+  if (r.repoId) state.repoId = r.repoId;
+  if (r.prKind && r.prKind !== state.prKind) {
+    state.prKind = r.prKind;
+    storageSet('revu.prKind', r.prKind);
+  }
+  if (changed) resetDiffState();
+  render();
+
+  try {
+    if (state.view === 'prs') {
+      if (!state.prLists[state.prKind] || isStale(state.prLists[state.prKind])) await loadPrs();
+      else renderMain();
+    } else if (state.view === 'pr') {
+      if (!state.prLists[state.prKind]) loadPrs();
+      await refresh({ repos: false });
+    } else {
+      // The repo list decides which repo is selected, so it has to land before the first diff.
+      if (!state.repos.length || !state.repoId) await loadRepos();
+      renderChrome();
+      await refresh({ repos: false });
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+const PR_POLL_MS = 60_000;
+const isStale = (list) => Date.now() - new Date(list.fetchedAt).getTime() > PR_POLL_MS;
+
+/** GitHub has no push channel here, so PR views poll while the tab is visible and catch up on focus. */
+function pollGitHub() {
+  if (document.visibilityState !== 'visible' || state.busy) return;
+  if (state.view === 'pr' && !state.composer) refresh({ repos: false });
+  if (state.view === 'prs') {
+    const list = state.prLists[state.prKind];
+    if (!list || isStale(list)) loadPrs();
+    else renderDashboard();
+  }
+}
+
 if (!token) {
   $('#main').innerHTML = `<p class="empty">Open the URL printed by <code>revu serve</code>; it includes the access token.</p>`;
 } else {
-  // The repo list decides which repo is selected, so it has to land before the first diff.
-  loadRepos()
-    .then(() => (renderChrome(), refresh({ repos: false })))
-    .catch((err) => toast(err.message));
+  window.addEventListener('hashchange', applyRoute);
+  document.addEventListener('visibilitychange', pollGitHub);
+  setInterval(pollGitHub, PR_POLL_MS);
+  applyRoute();
   connect();
 }
