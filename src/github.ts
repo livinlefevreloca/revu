@@ -43,7 +43,7 @@ export function ghErrorMessage(stdout: string, stderr: string): string {
   return stderr.trim().split('\n')[0] || 'gh failed';
 }
 
-async function graphql<T>(gh: GhRunner, query: string, variables: Record<string, unknown> = {}): Promise<T> {
+export async function graphql<T>(gh: GhRunner, query: string, variables: Record<string, unknown> = {}): Promise<T> {
   const json = JSON.parse(await gh(['api', 'graphql', '--input', '-'], { query, variables }));
   if (json.errors?.length) throw new GitHubError(json.errors.map((e: { message: string }) => e.message).join('; '));
   return json.data as T;
@@ -90,6 +90,8 @@ export interface PrSummary {
   url: string;
   author: string | null;
   authorIsBot: boolean;
+  /** OPEN, CLOSED or MERGED. The lists only hold open PRs; connected PRs can be any. */
+  state: string;
   isDraft: boolean;
   createdAt: string;
   updatedAt: string;
@@ -111,6 +113,10 @@ export interface PrSummary {
   lastActivity: Activity;
   /** How the viewer was asked to review: by name, only through a team, or not at all. */
   requestedViewer: 'direct' | 'team' | null;
+  /** Review list only: in the list because its repo shows all PRs, not because the viewer was asked. */
+  untagged: boolean;
+  /** GitHub says the PR cannot merge cleanly into its base. False while GitHub is still computing it. */
+  conflicts: boolean;
   /** Filled for the review list only; the authored list does not load changed files. */
   tags: PrTag[];
 }
@@ -149,29 +155,33 @@ query($q: String!, $first: Int!, $after: String) {
   }
 }`;
 
+/** What summarizePr reads, apart from the changed files. */
+export const PR_FIELDS = `
+  number title url state isDraft createdAt updatedAt headRefName baseRefName additions deletions totalCommentsCount mergeable
+  author { __typename login }
+  repository { nameWithOwner }
+  reviewDecision
+  reviewRequests(first: 20) { nodes { requestedReviewer { __typename
+    ... on User { login } ... on Team { slug organization { login } } ... on Bot { login } ... on Mannequin { login } } } }
+  assignees(first: 10) { nodes { login } }
+  latestReviews(first: 20) { nodes { state author { login } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  timelineItems(last: 10, itemTypes: [${TIMELINE_TYPES.join(', ')}]) { nodes { __typename
+    ... on IssueComment { createdAt author { __typename login } }
+    ... on PullRequestReview { submittedAt createdAt state author { __typename login } }
+    ... on PullRequestCommit { commit { committedDate author { name user { login } } } }
+    ... on HeadRefForcePushedEvent { createdAt actor { __typename login } }
+    ... on ReviewRequestedEvent { createdAt actor { __typename login } }
+    ... on ReadyForReviewEvent { createdAt actor { __typename login } }
+    ... on ConvertToDraftEvent { createdAt actor { __typename login } } } }`;
+
 const DETAILS_QUERY = `
 query($ids: [ID!]!, $files: Boolean!) {
   nodes(ids: $ids) {
-      ... on PullRequest {
-        number title url isDraft createdAt updatedAt headRefName baseRefName additions deletions totalCommentsCount
-        author { __typename login }
-        files(first: 100) @include(if: $files) { nodes { path } }
-        repository { nameWithOwner }
-        reviewDecision
-        reviewRequests(first: 20) { nodes { requestedReviewer { __typename
-          ... on User { login } ... on Team { slug organization { login } } ... on Bot { login } ... on Mannequin { login } } } }
-        assignees(first: 10) { nodes { login } }
-        latestReviews(first: 20) { nodes { state author { login } } }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
-        timelineItems(last: 10, itemTypes: [${TIMELINE_TYPES.join(', ')}]) { nodes { __typename
-          ... on IssueComment { createdAt author { __typename login } }
-          ... on PullRequestReview { submittedAt createdAt state author { __typename login } }
-          ... on PullRequestCommit { commit { committedDate author { name user { login } } } }
-          ... on HeadRefForcePushedEvent { createdAt actor { __typename login } }
-          ... on ReviewRequestedEvent { createdAt actor { __typename login } }
-          ... on ReadyForReviewEvent { createdAt actor { __typename login } }
-          ... on ConvertToDraftEvent { createdAt actor { __typename login } } } }
-      }
+    ... on PullRequest {
+      files(first: 100) @include(if: $files) { nodes { path } }
+      ${PR_FIELDS}
+    }
   }
 }`;
 
@@ -181,40 +191,86 @@ export interface PrList {
   /** How many PRs match on GitHub; more than items.length when the list was capped. */
   total: number;
   items: PrSummary[];
+  /** Stopped at the limit, with more PRs to load. */
+  partial: boolean;
   /** Review list only: code-gen PRs (opened by a bot) left out, and a GitHub search showing them. */
   codegen: { count: number; url: string } | null;
+  /** Review list only: repos whose every open PR is listed (config.allPrRepos). */
+  allPrRepos: string[];
   fetchedAt: string;
 }
 
-export async function listPullRequests(kind: PrListKind, config: RevuConfig = DEFAULT_CONFIG, gh: GhRunner = runGh): Promise<PrList> {
+/**
+ * The open PRs of one dashboard list, most recently updated first. `limit` caps how many load,
+ * for a quick first page; the list is then marked partial. `total` says how many there are.
+ */
+export async function listPullRequests(
+  kind: PrListKind,
+  config: RevuConfig = DEFAULT_CONFIG,
+  gh: GhRunner = runGh,
+  limit = LIST_MAX,
+): Promise<PrList> {
+  const max = Math.min(limit, LIST_MAX);
   const isBot = botCheck(config);
   const reviewing = kind === 'review';
   // Code-gen bots open hundreds of PRs that request review; leaving them out of the
   // search keeps the list to what a person wrote. Their count comes from a second search.
   const excludeBots = reviewing ? config.bots.map((b) => ` -author:${b}`).join('') : '';
-  const [found, everything] = await Promise.all([
-    searchIds(gh, `${LIST_SEARCHES[kind]}${excludeBots} sort:updated-desc`),
+  // Repos switched to "all PRs" add every open PR there; the viewer's own stay on the authored list.
+  // Several repo: qualifiers in one search match any of them.
+  const allRepos = reviewing ? config.allPrRepos : [];
+  const repoQuery = allRepos.length
+    ? `is:pr is:open archived:false -author:@me ${allRepos.map((r) => `repo:${r}`).join(' ')}${excludeBots} sort:updated-desc`
+    : null;
+  const [found, everything, inRepos] = await Promise.all([
+    searchIds(gh, `${LIST_SEARCHES[kind]}${excludeBots} sort:updated-desc`, max),
     reviewing ? searchIds(gh, LIST_SEARCHES[kind], 1) : null,
+    repoQuery ? searchIds(gh, repoQuery, max) : null,
   ]);
+  const asked = new Set(found.ids);
+  const extra = (inRepos?.ids ?? []).filter((id) => !asked.has(id));
+  const ids = [...found.ids, ...extra];
 
   const batches: string[][] = [];
-  for (let i = 0; i < found.ids.length; i += DETAIL_BATCH) batches.push(found.ids.slice(i, i + DETAIL_BATCH));
+  for (let i = 0; i < ids.length; i += DETAIL_BATCH) batches.push(ids.slice(i, i + DETAIL_BATCH));
+  const load = async (batch: string[]): Promise<any[]> => (await graphql<any>(gh, DETAILS_QUERY, { ids: batch, files: reviewing })).nodes;
   const nodes = (
-    await mapLimit(batches, DETAIL_CONCURRENCY, async (batch) => (await graphql<any>(gh, DETAILS_QUERY, { ids: batch, files: reviewing })).nodes)
+    await mapLimit(batches, DETAIL_CONCURRENCY, async (batch) => {
+      try {
+        return await load(batch);
+      } catch {
+        // GitHub answers some batches with a 502 or a timeout; smaller ones get through, and one bad batch must not lose the list.
+        const third = Math.ceil(batch.length / 3);
+        const parts = [batch.slice(0, third), batch.slice(third, 2 * third), batch.slice(2 * third)].filter((p) => p.length);
+        return (await mapLimit(parts, 1, load)).flat();
+      }
+    })
   ).flat();
   const ctx = { viewer: found.viewer, isBot, config };
-  const all = nodes.filter((n: any) => n?.number).map((n: any) => summarizePr(n, ctx));
-  if (!reviewing) return { viewer: found.viewer, kind, total: found.total, items: all, codegen: null, fetchedAt: new Date().toISOString() };
+  // Batches keep id order, so everything past the requested PRs came from the repo search.
+  const all = nodes.map((n: any, i) => n?.number && { ...summarizePr(n, ctx), untagged: i >= found.ids.length }).filter(Boolean) as PrSummary[];
+  if (!reviewing) {
+    return { viewer: found.viewer, kind, total: found.total, partial: limit < LIST_MAX && all.length < found.total, items: all, codegen: null, allPrRepos: [], fetchedAt: new Date().toISOString() };
+  }
 
   // GitHub App accounts (dependabot and the like) cannot be named in a search, so they are dropped here.
-  const items = all.filter((p) => !p.authorIsBot);
-  const byApps = all.length - items.length;
+  const people = all.filter((p) => !p.authorIsBot);
+  const byApps = all.length - people.length;
+  // Two searches each brought up to `max`; keep the newest `max` of both. The sort is stable,
+  // so equal times keep search order.
+  const items = people.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, max);
+  // PRs the repo search found beyond the requested ones. Overlap past the loaded page is
+  // unknown, so this can overcount until everything is loaded.
+  const extraTotal = inRepos ? inRepos.total - (inRepos.ids.length - extra.length) : 0;
+  const total = found.total + extraTotal - byApps;
   const authors = config.bots.map((b) => `author:${b}`).join(' ');
   return {
     viewer: found.viewer,
     kind,
-    total: found.total - byApps,
+    total,
+    partial: limit < LIST_MAX && items.length < total,
     items,
+    allPrRepos: allRepos,
     codegen: {
       count: everything!.total - found.total + byApps,
       url: `https://github.com/pulls?q=${encodeURIComponent(`${LIST_SEARCHES[kind]} ${authors}`)}`,
@@ -256,8 +312,43 @@ export function tagsFor(p: { repo: string; authorIsBot: boolean; files: string[]
   return tags;
 }
 
+export interface LoadedPr {
+  /** The ref as asked for; the node may name another repo if it was renamed. */
+  asked: string;
+  viewer: string;
+  /** Null when the ref is an issue, missing or not visible. */
+  node: any;
+}
+
+const REF_BATCH = 5;
+
+/** Load the given GraphQL PullRequest fields for PRs by ref, in small batches side by side. */
+export async function loadPrFields(gh: GhRunner, refs: string[], fields: string): Promise<LoadedPr[]> {
+  const load = async (batch: string[]): Promise<LoadedPr[]> => {
+    const vars = Object.fromEntries(batch.map((r, i) => [`u${i}`, `https://github.com/${r.replace(/\/(\d+)$/, '/pull/$1')}`]));
+    const query = `query(${batch.map((_, i) => `$u${i}: URI!`).join(', ')}) {
+      viewer { login }
+      ${batch.map((_, i) => `p${i}: resource(url: $u${i}) { ...Fields }`).join('\n      ')}
+    }
+    fragment Fields on PullRequest { ${fields} }`;
+    const data = await graphql<any>(gh, query, vars);
+    return batch.map((asked, i) => ({ asked, viewer: data.viewer.login, node: data[`p${i}`] }));
+  };
+  const batches: string[][] = [];
+  for (let i = 0; i < refs.length; i += REF_BATCH) batches.push(refs.slice(i, i + REF_BATCH));
+  const loaded = await mapLimit(batches, DETAIL_CONCURRENCY, async (batch) => {
+    try {
+      return await load(batch);
+    } catch {
+      // GitHub times out on a batch of large PRs now and then; one at a time gets through.
+      return (await mapLimit(batch, DETAIL_CONCURRENCY, (ref) => load([ref]))).flat();
+    }
+  });
+  return loaded.flat();
+}
+
 /** Map with at most `limit` calls in flight, keeping input order. */
-async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = new Array(items.length);
   let next = 0;
   const worker = async () => {
@@ -270,7 +361,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return results;
 }
 
-interface SummaryContext {
+export interface SummaryContext {
   viewer: string;
   isBot: (login: string | null | undefined, typename?: string) => boolean;
   config: RevuConfig;
@@ -302,6 +393,7 @@ export function summarizePr(n: any, ctx: SummaryContext = DEFAULT_CONTEXT): PrSu
     url: n.url,
     author: n.author?.login ?? null,
     authorIsBot,
+    state: n.state,
     isDraft: n.isDraft,
     createdAt: n.createdAt,
     updatedAt: n.updatedAt,
@@ -319,6 +411,8 @@ export function summarizePr(n: any, ctx: SummaryContext = DEFAULT_CONTEXT): PrSu
     checks: checksState(n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state),
     lastActivity: lastActivity(n.timelineItems?.nodes ?? [], n.createdAt, n.author?.login ?? null, ctx.isBot),
     requestedViewer,
+    untagged: false,
+    conflicts: n.mergeable === 'CONFLICTING',
     tags: files
       ? tagsFor({ repo: n.repository.nameWithOwner, authorIsBot, files, requested }, ctx.config)
       : [],
@@ -425,8 +519,25 @@ export interface PrInfo {
   headRefName: string;
   baseRefName: string;
   headRefOid: string;
+  /** The head branch lives in a fork. */
+  isCrossRepository: boolean;
+  /** GitHub says it cannot merge cleanly into baseRefName. */
+  conflicts: boolean;
   viewerDidAuthor: boolean;
   review: ReviewState;
+  /** Asked to review and not done so yet. */
+  requestedReviewers: Reviewer[];
+  /** The latest review from each person who has reviewed. */
+  reviewedBy: { login: string; state: string }[];
+  /** GitHub's suggestions, from who has changed the same code. */
+  suggestedReviewers: Reviewer[];
+}
+
+/** Someone a review can be asked of: a person by login, or a team as "org/slug". */
+export interface Reviewer {
+  kind: 'user' | 'team';
+  login: string;
+  name: string | null;
 }
 
 export interface PrDetail {
@@ -448,12 +559,14 @@ query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      id number title url body state isDraft createdAt headRefName baseRefName headRefOid viewerDidAuthor reviewDecision
+      id number title url body state isDraft createdAt headRefName baseRefName headRefOid isCrossRepository mergeable viewerDidAuthor reviewDecision
       author { login }
       repository { nameWithOwner }
       pending: reviews(first: 5, states: [PENDING]) { nodes { id viewerDidAuthor } }
       reviews(last: 100) { nodes { id state body submittedAt createdAt author { __typename login } } }
       latestReviews(first: 20) { nodes { state author { login } } }
+      reviewRequests(first: 30) { nodes { requestedReviewer { __typename ... on User { login name } ... on Team { slug name organization { login } } ... on Bot { login } ... on Mannequin { login } } } }
+      suggestedReviewers { reviewer { login name } }
       reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { ${THREAD_FIELDS} } }
     }
   }
@@ -504,14 +617,71 @@ export async function getPullRequest(ref: PrRef, gh: GhRunner = runGh): Promise<
       headRefName: pr.headRefName,
       baseRefName: pr.baseRefName,
       headRefOid: pr.headRefOid,
+      isCrossRepository: pr.isCrossRepository ?? false,
+      conflicts: pr.mergeable === 'CONFLICTING',
       viewerDidAuthor: pr.viewerDidAuthor,
       review: reviewState(pr.reviewDecision, approvers, changers, latest),
+      requestedReviewers: (pr.reviewRequests?.nodes ?? []).map((n: any) => toReviewer(n.requestedReviewer)).filter(Boolean),
+      reviewedBy: latest.filter((r) => r.author).map((r) => ({ login: r.author!.login, state: r.state })),
+      suggestedReviewers: (pr.suggestedReviewers ?? []).map((s: any) => toReviewer({ __typename: 'User', ...s.reviewer })).filter(Boolean),
     },
     files,
     threads: threadNodes.map(toThread).filter((t): t is PrThread => t !== null),
     reviews: pr.reviews.nodes.filter((r: any) => r.state !== 'PENDING').map(toReview),
     pendingReview: pending ? { id: pending.id } : null,
   };
+}
+
+function toReviewer(r: any): Reviewer | null {
+  if (!r) return null;
+  if (r.__typename === 'Team') return { kind: 'team', login: `${r.organization.login}/${r.slug}`, name: r.name ?? null };
+  return r.login ? { kind: 'user', login: r.login, name: r.name ?? null } : null;
+}
+
+const REVIEWER_SEARCH_QUERY = `
+query($owner: String!, $name: String!, $q: String!) {
+  repository(owner: $owner, name: $name) { assignableUsers(first: 10, query: $q) { nodes { login name } } }
+}`;
+
+const TEAM_SEARCH_QUERY = `
+query($org: String!, $q: String!) {
+  organization(login: $org) { teams(first: 10, query: $q) { nodes { slug name } } }
+}`;
+
+/**
+ * People and teams that can be asked to review a PR, matching what was typed: people who
+ * can be assigned in the repo, and teams of the repo's organization.
+ */
+export async function searchReviewers(ref: PrRef, q: string, gh: GhRunner = runGh): Promise<Reviewer[]> {
+  const [users, teams] = await Promise.all([
+    graphql<any>(gh, REVIEWER_SEARCH_QUERY, { owner: ref.owner, name: ref.repo, q }),
+    // A repo owned by a person has no teams; that is not an error worth showing.
+    graphql<any>(gh, TEAM_SEARCH_QUERY, { org: ref.owner, q }).catch(() => null),
+  ]);
+  return [
+    ...(users.repository?.assignableUsers.nodes ?? []).map((u: any) => ({ kind: 'user' as const, login: u.login, name: u.name ?? null })),
+    ...(teams?.organization?.teams.nodes ?? []).map((t: any) => ({ kind: 'team' as const, login: `${ref.owner}/${t.slug}`, name: t.name ?? null })),
+  ];
+}
+
+/** The REST body naming people by login and teams by slug; a team must be in the PR's organization. */
+function reviewerBody(ref: PrRef, reviewers: Pick<Reviewer, 'kind' | 'login'>[]) {
+  const teams = reviewers.filter((r) => r.kind === 'team').map((r) => {
+    const [org, slug] = r.login.split('/');
+    if (org.toLowerCase() !== ref.owner.toLowerCase() || !slug) throw new GitHubError(`${r.login} is not a team in ${ref.owner}`);
+    return slug;
+  });
+  return { reviewers: reviewers.filter((r) => r.kind === 'user').map((r) => r.login), team_reviewers: teams };
+}
+
+/** Ask people and teams to review a PR. GitHub notifies them. */
+export async function requestReviewers(ref: PrRef, reviewers: Pick<Reviewer, 'kind' | 'login'>[], gh: GhRunner = runGh): Promise<void> {
+  await gh(['api', '-X', 'POST', `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/requested_reviewers`, '--input', '-'], reviewerBody(ref, reviewers));
+}
+
+/** Withdraw review requests that have not been answered. */
+export async function removeReviewRequests(ref: PrRef, reviewers: Pick<Reviewer, 'kind' | 'login'>[], gh: GhRunner = runGh): Promise<void> {
+  await gh(['api', '-X', 'DELETE', `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}/requested_reviewers`, '--input', '-'], reviewerBody(ref, reviewers));
 }
 
 async function listFiles(ref: PrRef, gh: GhRunner): Promise<FileDiff[]> {
@@ -696,6 +866,22 @@ export async function submitPrReview(
     gh,
     `mutation($input: AddPullRequestReviewInput!) { addPullRequestReview(input: $input) { pullRequestReview { id } } }`,
     { input: { pullRequestId: pr.id, commitOID: pr.headRefOid, event: GH_EVENTS[verdict], body } },
+  );
+}
+
+/** Close a PR without merging it. It can be reopened on GitHub. */
+export async function closePullRequest(ref: PrRef, gh: GhRunner = runGh): Promise<void> {
+  const { id } = await prIds(ref, gh);
+  await graphql(gh, `mutation($input: ClosePullRequestInput!) { closePullRequest(input: $input) { pullRequest { id } } }`, { input: { pullRequestId: id } });
+}
+
+/** Take a draft PR out of draft. GitHub then notifies its reviewers. */
+export async function markReadyForReview(ref: PrRef, gh: GhRunner = runGh): Promise<void> {
+  const { id } = await prIds(ref, gh);
+  await graphql(
+    gh,
+    `mutation($input: MarkPullRequestReadyForReviewInput!) { markPullRequestReadyForReview(input: $input) { pullRequest { id } } }`,
+    { input: { pullRequestId: id } },
   );
 }
 

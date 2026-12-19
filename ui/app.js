@@ -2,9 +2,7 @@
 // calls render(), which rebuilds the page from it while keeping drafts and focus.
 
 import hljs from '/vendor/highlight.js';
-
-const params = new URLSearchParams(location.search);
-const token = params.get('token') ?? '';
+import { initResolver, openResolver, renderResolver, resolverAction, resolverEvent, resolverSelect } from '/resolve.js';
 
 const state = {
   /** "prs" (the pull request dashboard), "pr" (one pull request) or "local" (a worktree's uncommitted changes). */
@@ -12,18 +10,38 @@ const state = {
   me: null,
   repos: [],
   repoFilter: '',
+  /** Sidebar sections folded away: "repos", "files". */
+  foldedSections: new Set((storageGet('revu.folded') ?? '').split(',').filter(Boolean)),
+  /** PR view: narrows the sidebar's file tree by path. Cleared when another PR opens. */
+  fileFilter: '',
   repoId: null,
   /** The open pull request as "owner/repo/number". */
   prRef: null,
   /** Dashboard: which list, the loaded lists by kind, and how they are arranged. */
   prKind: storageGet('revu.prKind') === 'review' ? 'review' : 'authored',
   prLists: {},
+  /** PR ref -> { clone, repo }: the local clone and the worktree holding the PR's branch. */
+  prLocal: {},
+  /** Worktree id -> { refs, defaultBranch }: bases to offer in base mode. */
+  refs: {},
   prError: null,
   prFilter: '',
+  /** The connected view's own search, so a search that found its starting PR does not hide the rest. */
+  graphFilter: '',
+  /** The last full-text search: { key, terms, hits: ref -> [{ term, where, snippet }], loading, error }. */
+  prSearch: null,
   /** Review list only: "all", "migration" or "replication". */
   prTag: storageGet('revu.prTag') ?? 'all',
   prSort: readJson(storageGet('revu.prSort')).key ? readJson(storageGet('revu.prSort')) : { key: 'activity', dir: 'desc' },
-  prGroup: storageGet('revu.prGroup') !== 'off',
+  /** How the dashboard groups rows: "repo", "branch" or "none". */
+  prGroup: { off: 'none', none: 'none', branch: 'branch' }[storageGet('revu.prGroup')] ?? 'repo',
+  /** Refs ticked on the dashboard. Kept across tabs, filters and the connected view. */
+  selected: new Set(),
+  /** The connected-PRs view: { refs, data, loading, error }, or null for the normal lists. */
+  graph: null,
+  graphOpenOnly: false,
+  /** Like prGroup, for the connected view, which also has "distance": links from the starting PRs. */
+  graphGroup: 'distance',
   mode: storageGet('revu.mode') ?? 'unstaged',
   data: null,
   /** Open line composer: { file, line, side }. */
@@ -42,6 +60,17 @@ const state = {
   /** Large files the user chose to render. */
   loadedFiles: new Set(),
   reviewOpen: false,
+  /** Pinned views from the server, whether their menu is open, and the pin being renamed. */
+  pins: [],
+  pinsOpen: false,
+  /** The selection bar's Actions menu is open. */
+  bulkMenu: false,
+  /**
+   * The request-review picker: { scope, q, results, loading, error }, or null when closed. Scope "pr" is
+   * the open PR's header; "selection" is the selected PRs, from the selection bar.
+   */
+  picker: null,
+  renamingPin: null,
   /** Draft key of a textarea an action just opened; the next render focuses it once. */
   autofocus: null,
   busy: false,
@@ -54,7 +83,7 @@ const $ = (sel) => document.querySelector(sel);
 async function api(path, body) {
   const res = await fetch(path, {
     method: body ? 'POST' : 'GET',
-    headers: { 'x-revu-token': token, ...(body ? { 'content-type': 'application/json' } : {}) },
+    headers: body ? { 'content-type': 'application/json' } : {},
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await res.json().catch(() => ({}));
@@ -75,7 +104,9 @@ async function loadRepos() {
   lastRepos = raw;
   const { me, repos } = json;
   state.me = me;
-  state.repos = repos;
+  state.repos = repos.sort(
+    (a, b) => repoName(a).localeCompare(repoName(b)) || a.commonDir.localeCompare(b.commonDir) || isLinked(a) - isLinked(b) || a.name.localeCompare(b.name),
+  );
   if (!state.repoId || !repos.some((r) => r.id === state.repoId)) {
     state.repoId = (repos.find((r) => r.changed > 0 || r.open > 0) ?? repos[0])?.id ?? null;
   }
@@ -97,7 +128,7 @@ async function loadDiff() {
   const json = await api(
     state.view === 'pr'
       ? `/api/pr?pr=${encodeURIComponent(state.prRef)}`
-      : `/api/diff?repo=${encodeURIComponent(state.repoId)}&mode=${state.mode}`,
+      : `/api/diff?repo=${encodeURIComponent(state.repoId)}&mode=${state.mode}${state.mode === 'base' ? `&base=${encodeURIComponent(baseFor(state.repoId))}` : ''}`,
   );
   // A newer request (repo or mode switch) superseded this one while it was in flight.
   if (seq !== diffSeq) return false;
@@ -108,22 +139,91 @@ async function loadDiff() {
   return true;
 }
 
-/** Load a dashboard list. GitHub search is slow, so the server caches it for a minute unless forced. */
-async function loadPrs({ force = false } = {}) {
-  const kind = state.prKind;
-  state.prLoading = true;
-  if (state.view === 'prs') renderMain();
+/**
+ * Load a dashboard list. The server keeps both lists built and answers from its cache at
+ * once; force waits for a fresh GitHub search. Quiet loads (preloads, pushes, polls) show
+ * no loading state and keep the last list on failure.
+ */
+async function loadPrs({ kind = state.prKind, force = false, quiet = false } = {}) {
+  const shown = () => kind === state.prKind;
+  if (!quiet && shown()) {
+    state.prLoading = true;
+    if (state.view === 'prs') renderMain();
+  }
   try {
     state.prLists[kind] = await api(`/api/prs?kind=${kind}${force ? '&refresh=1' : ''}`);
-    state.prError = null;
+    if (shown()) state.prError = null;
   } catch (err) {
-    state.prError = err.message;
+    if (!quiet && shown()) state.prError = err.message;
   } finally {
-    state.prLoading = false;
+    if (!quiet && shown()) state.prLoading = false;
   }
-  if (state.view === 'prs') renderMain();
-  else if (state.view === 'pr') renderSidebar();
+  if (state.view === 'prs') renderDashboard();
 }
+
+/** Load the PRs connected to the given ones, keeping the last result on screen while refreshing. */
+/** Load a connected or selected-only view; the server answers from its cache unless fresh is asked for. */
+async function loadGraph(refs, depth, fresh = false) {
+  const same = state.graph?.refs.join() === refs.join();
+  // Keeps the last result on screen while another distance loads.
+  const graph = { refs, depth, data: same ? state.graph.data : null, loading: true, error: null };
+  state.graph = graph;
+  renderDashboard();
+  try {
+    graph.data = { ...(await api(`/api/prs/graph?prs=${refs.map(encodeURIComponent).join(',')}&depth=${depth}${fresh ? '&refresh=1' : ''}`)), kind: 'graph', depth };
+  } catch (err) {
+    graph.error = err.message;
+    if (graph.data) toast(err.message);
+  } finally {
+    graph.loading = false;
+  }
+  if (state.graph === graph && state.view === 'prs') renderDashboard();
+}
+
+/** What the search box holds on the page shown: the connected view's search or the list's. */
+const filterText = () => (state.graph ? state.graphFilter : state.prFilter);
+
+const GRAPH_DEPTHS = [1, 2, 3];
+// ---------- view settings in the address ----------
+// A dashboard view's address holds everything that shapes it, so a refresh, a pin or a copied
+// link opens it the same way: #prs=<kind>[&graph=|&set=refs][&depth=n][&q=search][&group=g]
+// [&open=1][&tag=t][&sort=key-dir]. Changing a setting replaces the address without new history.
+
+const DEFAULT_SORT = { key: 'activity', dir: 'desc' };
+const GROUPS = ['repo', 'branch', 'none', 'distance'];
+/** Encode a value for the address, leaving / and , readable. */
+const enc = (v) => encodeURIComponent(v).replace(/%2F/gi, '/').replace(/%2C/gi, ',');
+
+function dashHash({ kind = state.prKind, refs = null, depth = 2, q = '', group = null, open = false, tag = 'all', sort = state.prSort } = {}) {
+  const parts = [`prs=${kind}`];
+  if (refs) parts.push(depth === 0 ? `set=${refs.join(',')}` : `graph=${refs.join(',')}`);
+  if (refs && depth !== 0 && depth !== 2) parts.push(`depth=${depth}`);
+  if (q.trim()) parts.push(`q=${enc(q)}`);
+  if (group) parts.push(`group=${group}`);
+  if (open) parts.push('open=1');
+  if (!refs && kind === 'review' && tag !== 'all') parts.push(`tag=${tag}`);
+  if (sort.key !== DEFAULT_SORT.key || sort.dir !== DEFAULT_SORT.dir) parts.push(`sort=${sort.key}-${sort.dir}`);
+  return `#${parts.join('&')}`;
+}
+
+/** A new connected view of refs, or the "only these PRs" view at depth 0, with nothing filtered. */
+const graphHash = (refs, depth = 2) => dashHash({ refs, depth });
+/** The list with its own search, grouping and tag. */
+const listHash = (kind = state.prKind) => dashHash({ kind, q: state.prFilter, group: state.prGroup, tag: state.prTag });
+/** The connected or selected-only view on screen, with its settings; another depth if given. */
+const graphViewHash = (depth = state.graph.depth) =>
+  dashHash({ refs: state.graph.refs, depth, q: state.graphFilter, group: graphGrouping(), open: state.graphOpenOnly });
+
+/** Write the dashboard's settings into the address, and remember it for the way back from a PR. */
+function syncHash() {
+  if (state.view !== 'prs') return;
+  const hash = state.graph ? graphViewHash() : listHash();
+  if (location.hash !== hash) history.replaceState(null, '', hash);
+  state.lastDashHash = hash;
+  renderPins();
+}
+/** How the connected view is grouped; the selected-only view has no distances to group by. */
+const graphGrouping = () => (state.graph?.depth === 0 && state.graphGroup === 'distance' ? 'repo' : state.graphGroup);
 
 const inPr = () => state.view === 'pr';
 
@@ -223,22 +323,24 @@ function renderChrome() {
 }
 
 function renderTopbar() {
-  const tab = state.view === 'local' ? 'local' : 'prs';
+  const tab = state.view === 'local' || state.view === 'resolve' ? 'local' : 'prs';
   document.querySelectorAll('[data-tab]').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab));
-  $('#layout').classList.toggle('full', state.view === 'prs');
+  $('#layout').classList.toggle('full', state.view === 'prs' || state.view === 'resolve');
   $('#mode').hidden = state.view !== 'local';
+  syncSelection();
 
   const repo = state.repos.find((r) => r.id === state.repoId);
   const pr = inPr() ? state.data?.pr : null;
   $('#repo-title').innerHTML =
-    state.view === 'local' && repo
-      ? `<b>${esc(repo.name)}</b>${repo.branch ? ` · ${esc(repo.branch)}` : ''} <span class="hint">${esc(repo.path)}</span>`
+    (state.view === 'local' || state.view === 'resolve') && repo
+      ? `<b>${esc(worktreeLabel(repo))}</b>${repo.branch ? ` · ${esc(repo.branch)}` : ''} <span class="hint">${esc(repo.path)}</span>`
       : pr
         ? `<b>${esc(pr.repo)}#${pr.number}</b> · ${esc(pr.title)}`
         : '';
   document.querySelectorAll('[data-action=mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === state.mode));
 
-  if (state.view === 'prs' || (inPr() && !state.data?.pr)) {
+  renderPins();
+  if (state.view === 'prs' || state.view === 'resolve' || (inPr() && !state.data?.pr)) {
     $('#review-slot').innerHTML = '';
     return;
   }
@@ -248,6 +350,132 @@ function renderTopbar() {
   $('#review-slot').innerHTML =
     `<button class="btn ${pending ? 'primary' : ''}" data-action="review-toggle" ${state.repoId || inPr() ? '' : 'disabled'}>${label} ▾</button>` +
     (state.reviewOpen ? reviewPopover(pending, pendingCount) : '');
+}
+
+// ---------- pinned views ----------
+
+async function loadPins() {
+  try {
+    state.pins = (await api('/api/pins')).pins ?? [];
+  } catch (err) {
+    toast(err.message);
+  }
+  renderPins();
+}
+
+/** The page as it is now, to pin. The address holds all of it; search and grouping are kept apart too, for the menu. */
+function currentView() {
+  const dash = state.view === 'prs';
+  return {
+    hash: dash ? (state.graph ? graphViewHash() : listHash()) : location.hash || '#prs',
+    filter: dash ? filterText() : '',
+    group: dash ? (state.graph ? graphGrouping() : state.prGroup) : null,
+  };
+}
+
+/** A name for a new pin, from what the page shows. */
+function viewName() {
+  const filter = filterText().trim();
+  const search = filter ? ` · "${filter}"` : '';
+  if (state.view === 'prs' && state.graph?.depth === 0) {
+    const refs = state.graph.refs.map(shortRef);
+    return `${refs.length > 3 ? `${refs.length} pull requests: ${refs.slice(0, 3).join(', ')}…` : refs.join(', ')}${search}`;
+  }
+  if (state.view === 'prs' && state.graph) {
+    return `Connected to ${state.graph.refs.map(shortRef).join(', ')}${state.graph.depth === 2 ? '' : ` · ${state.graph.depth} links`}${search}`;
+  }
+  if (state.view === 'prs') return `${state.prKind === 'review' ? 'Review requested' : 'Your pull requests'}${search}`;
+  if (inPr()) return state.data?.pr ? `${shortRef(state.prRef)} · ${state.data.pr.title}` : shortRef(state.prRef);
+  const repo = state.repos.find((r) => r.id === state.repoId);
+  return repo ? worktreeLabel(repo) : 'Local changes';
+}
+
+/**
+ * A pin's full address. Pins made before settings lived in the address kept the search and
+ * grouping beside it; this puts them in.
+ */
+function pinHash(pin) {
+  const p = new URLSearchParams(pin.hash.slice(1));
+  if (!p.has('prs')) return pin.hash;
+  return pin.hash + (pin.filter && !p.has('q') ? `&q=${enc(pin.filter)}` : '') + (pin.group && !p.has('group') ? `&group=${pin.group}` : '');
+}
+
+/** What a pin keeps besides its place, for the menu. */
+function pinDetail(pin) {
+  const p = new URLSearchParams(pinHash(pin).slice(1));
+  const group = p.get('group');
+  const sort = p.get('sort');
+  return [
+    p.get('q') && `search "${p.get('q')}"`,
+    group && `grouped by ${{ repo: 'repository', distance: 'links away' }[group] ?? group}`,
+    p.get('open') && 'open only',
+    p.get('tag') && `${p.get('tag')} only`,
+    sort && `sorted by ${sort.replace('-', ' ')}`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function renderPins() {
+  const here = currentView();
+  const pinnedHere = state.pins.find((p) => pinHash(p) === here.hash);
+  const menu = !state.pinsOpen
+    ? ''
+    : `<div class="popover pins">
+        <div class="row"><h3 class="grow">Pinned views</h3>
+          ${pinnedHere ? `<span class="hint">This view is pinned</span>` : `<button class="btn small primary" data-action="pin-add">Pin this view</button>`}</div>
+        ${state.pins.length ? '' : '<p class="hint">Nothing pinned yet. Pin a list with its search, a set of connected PRs, a PR or a worktree, and open it again from here.</p>'}
+        ${state.pins
+          .map((p) =>
+            state.renamingPin === p.id
+              ? `<div class="pin-row"><input class="pin-name" data-pin="${esc(p.id)}" value="${esc(p.name)}" maxlength="200" aria-label="Pin name" />
+                  <button class="btn small primary" data-action="pin-rename-save" data-pin="${esc(p.id)}">Save</button></div>`
+              : `<div class="pin-row ${p === pinnedHere ? 'here' : ''}">
+                  <a href="${esc(p.hash)}" data-action="pin-open" data-pin="${esc(p.id)}"><span class="pin-title">${esc(p.name)}</span>${pinDetail(p) ? `<span class="hint">${esc(pinDetail(p))}</span>` : ''}</a>
+                  <button class="icon" data-action="pin-update" data-pin="${esc(p.id)}" title="${p === pinnedHere ? 'This pin already shows this view' : 'Change this pin to the view on screen, keeping its name'}" ${p === pinnedHere ? 'disabled' : ''}>↻</button>
+                  <button class="icon" data-action="pin-rename" data-pin="${esc(p.id)}" title="Rename">✎</button>
+                  <button class="icon" data-action="pin-delete" data-pin="${esc(p.id)}" title="Remove this pin">✕</button></div>`,
+          )
+          .join('')}
+      </div>`;
+  $('#pins-slot').innerHTML =
+    `<button class="btn ${pinnedHere ? 'pinned' : ''}" data-action="pins-toggle" aria-expanded="${state.pinsOpen}" title="${pinnedHere ? `Pinned as "${esc(pinnedHere.name)}"` : 'Pin this view, or open a pinned one'}">${pinnedHere ? '★' : '☆'} Pinned${state.pins.length ? ` <span class="count">${state.pins.length}</span>` : ''} ▾</button>` + menu;
+  $('.pin-name')?.focus();
+}
+
+/** Open a pinned view. Its address carries the settings, which the route applies. */
+function openPin(pin) {
+  state.pinsOpen = false;
+  const hash = pinHash(pin);
+  if (location.hash === hash) applyRoute();
+  else location.hash = hash;
+}
+
+async function pinAction(action, id) {
+  try {
+    if (action === 'pin-add') {
+      const pin = await api('/api/pins', { name: viewName(), ...currentView() });
+      state.pins.push(pin);
+      state.renamingPin = pin.id; // offer to change the name straight away
+      toast('Pinned. Rename it, or press Enter to keep the name.');
+    } else if (action === 'pin-update') {
+      const pin = state.pins.find((p) => p.id === id);
+      Object.assign(pin, await api('/api/pins/update', { id, ...currentView() }));
+      toast(`"${pin.name}" now opens this view`);
+    } else if (action === 'pin-rename') {
+      state.renamingPin = id;
+    } else if (action === 'pin-rename-save') {
+      const name = document.querySelector(`.pin-name[data-pin="${id}"]`)?.value.trim();
+      if (name) Object.assign(state.pins.find((p) => p.id === id), await api('/api/pins/rename', { id, name }));
+      state.renamingPin = null;
+    } else if (action === 'pin-delete') {
+      await api('/api/pins/delete', { id });
+      state.pins = state.pins.filter((p) => p.id !== id);
+    }
+  } catch (err) {
+    toast(err.message);
+  }
+  renderPins();
 }
 
 function reviewPopover(pending, count) {
@@ -278,42 +506,59 @@ function reviewPopover(pending, count) {
 }
 
 function renderSidebar() {
-  if (state.view === 'prs') return;
-  const filter = state.repoFilter.toLowerCase();
-  $('#repo-filter').placeholder = inPr() ? 'Filter pull requests' : 'Filter repos';
-  $('#repos').innerHTML = inPr() ? renderPrSidebar(filter) : renderRepoList(filter);
+  if (state.view === 'prs' || state.view === 'resolve') return;
+  const box = $('#repo-filter');
+  const filter = inPr() ? state.fileFilter : state.repoFilter;
+  box.placeholder = inPr() ? 'Filter files' : 'Filter repos';
+  if (box.value !== filter) box.value = filter;
+  // The box filters the section it belongs to, so it folds away with it.
+  box.hidden = state.foldedSections.has(inPr() ? 'files' : 'repos');
+  $('#repos').innerHTML = inPr() ? prBackLink() : renderRepoList(filter.toLowerCase());
   renderFileTree();
 }
 
-/** The current dashboard list, so you can move between pull requests without going back. */
-function renderPrSidebar(filter) {
-  const items = (state.prLists[state.prKind]?.items ?? []).filter(
-    (p) => !filter || `${p.repo} ${p.title} ${p.number}`.toLowerCase().includes(filter),
-  );
-  return (
-    `<a class="side-item back" href="#prs">← All pull requests</a>` +
-    `<div class="section-label">${state.prKind === 'review' ? 'Review requested' : 'Your pull requests'}</div>` +
-    items
-      .map(
-        (p) => `<a class="side-item ${p.ref === state.prRef ? 'on' : ''}" href="#pr=${esc(p.ref)}" title="${esc(`${p.repo}#${p.number}: ${p.title}`)}">
-          <span class="name">${esc(p.title)} <span class="sub">${esc(p.repo.split('/')[1])}#${p.number}</span></span>${reviewDot(p.review)}</a>`,
-      )
-      .join('')
-  );
+/** A sidebar section's heading, which folds and unfolds it. */
+function sectionHead(section, label) {
+  const folded = state.foldedSections.has(section);
+  return `<button class="section-label" data-action="fold-section" data-section="${section}" aria-expanded="${!folded}"><span class="chev">${folded ? '▸' : '▾'}</span>${label}</button>`;
 }
 
+/** Back to where the PR was opened from: the connected view or the list. */
+function prBackLink() {
+  const graph = state.graph;
+  return `<a class="side-item back" href="${esc(state.lastDashHash ?? listHash())}">← ${graph ? (graph.depth === 0 ? 'Selected' : 'Connected') : 'All'} pull requests</a>`;
+}
+
+/** Where a repo's main checkout is. Its worktrees share that checkout's .git, wherever they are on disk. */
+const mainPath = (r) => r.commonDir.replace(/\/\.git$/, '');
+const repoName = (r) => mainPath(r).split('/').pop();
+const isLinked = (r) => r.path !== mainPath(r);
+/** "albert-k8s" for a main checkout, "albert-k8s/some-fix" for one of its worktrees. */
+const worktreeLabel = (r) => (isLinked(r) ? `${repoName(r)}/${r.name}` : r.name);
+
+/** Repositories by name, each with its main checkout first and its worktrees nested below. */
 function renderRepoList(filter) {
-  const repos = state.repos.filter((r) => !filter || r.name.toLowerCase().includes(filter) || (r.branch ?? '').toLowerCase().includes(filter));
+  const matches = (r) => !filter || `${worktreeLabel(r)} ${r.branch ?? ''}`.toLowerCase().includes(filter);
+  const item = (r) => {
+    const linked = isLinked(r);
+    const counts =
+      (r.open ? `<span class="count open" title="Open threads">${r.open}</span>` : '') +
+      (r.addressed ? `<span class="count addressed" title="Addressed threads">${r.addressed}</span>` : '') +
+      (r.changed ? `<span class="count" title="Changed files">${r.changed}</span>` : '');
+    // Worktrees are usually named after their branch; only say the branch when it adds something.
+    const branch = r.branch && !(linked && r.branch.split('/').pop() === r.name) ? r.branch : '';
+    return `<button class="side-item ${linked ? 'worktree' : 'repo'} ${r.id === state.repoId ? 'on' : ''} ${r.changed || r.open ? '' : 'dim'}" data-action="repo" data-repo="${esc(r.id)}" title="${esc(`${worktreeLabel(r)}${r.branch ? `\non ${r.branch}` : ''}\n${r.path}`)}">
+      <span class="name">${esc(r.name)} <span class="sub">${esc(branch)}</span></span>${counts}</button>`;
+  };
+  if (state.foldedSections.has('repos')) return sectionHead('repos', `Repositories <span class="hint">· ${state.repos.length}</span>`);
   return (
-    `<div class="section-label">Repositories</div>` +
-    repos
-      .map((r) => {
-        const counts =
-          (r.open ? `<span class="count open" title="Open threads">${r.open}</span>` : '') +
-          (r.addressed ? `<span class="count addressed" title="Addressed threads">${r.addressed}</span>` : '') +
-          (r.changed ? `<span class="count" title="Changed files">${r.changed}</span>` : '');
-        return `<button class="side-item ${r.id === state.repoId ? 'on' : ''} ${r.changed || r.open ? '' : 'dim'}" data-action="repo" data-repo="${esc(r.id)}" title="${esc(r.path)}">
-          <span class="name">${esc(r.name)} <span class="sub">${esc(r.branch ?? '')}</span></span>${counts}</button>`;
+    sectionHead('repos', 'Repositories') +
+    [...groupBy(state.repos, (r) => r.commonDir).values()]
+      .map((group) => {
+        const shown = group.filter(matches);
+        if (!shown.length) return '';
+        // A repo whose own checkout is filtered out still heads its worktrees.
+        return (isLinked(shown[0]) ? `<div class="side-item repo dim">${esc(repoName(shown[0]))}</div>` : '') + shown.map(item).join('');
       })
       .join('')
   );
@@ -322,9 +567,11 @@ function renderRepoList(filter) {
 function renderFileTree() {
   const files = state.data ? fileEntries() : [];
   const viewedCount = files.filter((f) => isViewed(f)).length;
+  const filter = inPr() ? state.fileFilter.trim().toLowerCase() : '';
+  const shown = filter ? files.filter((f) => f.path.toLowerCase().includes(filter)) : files;
   $('#files').innerHTML = files.length
-    ? `<div class="section-label">Files <span class="hint">· ${viewedCount}/${files.length} viewed</span></div>` +
-      renderTreeNode(compressTree(buildTree(files)), 0)
+    ? sectionHead('files', `Files <span class="hint">· ${viewedCount}/${files.length} viewed</span>`) +
+      (state.foldedSections.has('files') ? '' : shown.length ? renderTreeNode(compressTree(buildTree(shown)), 0) : '<p class="hint">No files match.</p>')
     : '';
 }
 
@@ -364,7 +611,7 @@ function renderTreeNode(node, depth) {
   return (
     dirs
       .map((dir) => {
-        const collapsed = state.collapsedDirs.has(dir.path);
+        const collapsed = !(inPr() && state.fileFilter.trim()) && state.collapsedDirs.has(dir.path);
         const open = countOpen(dir);
         return `<button class="side-item dir" data-action="toggle-dir" data-dir="${esc(dir.path)}" ${pad(depth)} title="${esc(dir.path)}">
             <span class="chev">${collapsed ? '▸' : '▾'}</span><span class="name">${esc(dir.name)}</span>
@@ -460,6 +707,12 @@ function renderMain() {
     renderDashboard();
     return;
   }
+  if (state.view === 'resolve') {
+    renderedView = 'resolve';
+    fileCache.clear();
+    renderResolver(main);
+    return;
+  }
   if (state.view === 'local' && !state.repoId) {
     main.innerHTML = `<p class="empty">No git repositories found under the served directories.</p>`;
     fileCache.clear();
@@ -498,15 +751,20 @@ function renderMain() {
         ${files.length ? `<button class="btn small" data-action="expand-all">Expand all</button>
         <button class="btn small" data-action="collapse-all">Collapse all</button>` : ''}</div>`
       : '';
-  const head = (inPr() ? renderPrHeader(state.data.pr) : '') + reviewBar + toolbar;
+  const head = (inPr() ? renderPrHeader(state.data.pr) : localBar()) + reviewBar + toolbar;
   if ($('#main-head').dataset.html !== head) {
     $('#main-head').innerHTML = head;
     $('#main-head').dataset.html = head;
+    if (inPr()) renderPicker();
   }
 
   const list = $('#file-list');
   if (files.length === 0) {
-    const what = hidden ? 'Only permission changes' : `No ${state.mode === 'head' ? 'uncommitted' : 'unstaged'} changes`;
+    const what = hidden
+      ? 'Only permission changes'
+      : state.mode === 'base'
+        ? `No changes against ${state.data?.base ?? 'the base'}`
+        : `No ${state.mode === 'head' ? 'uncommitted' : 'unstaged'} changes`;
     list.innerHTML = inPr() ? `<p class="empty">This pull request changes no files.</p>` : `<p class="empty">${what} in this worktree.</p>`;
     fileCache.clear();
     return;
@@ -633,7 +891,7 @@ function renderTable(path, diff, threads, placed) {
       const line = side === 'old' ? l.oldLine : l.newLine;
       rows.push(`<tr class="line ${l.kind}" data-anchor="${esc(`${path}|${side}|${line}`)}">
         <td class="num">${l.oldLine ?? ''}</td>
-        <td class="num">${l.newLine ?? ''}<button class="add-btn" data-action="compose" data-file="${esc(path)}" data-line="${line}" data-side="${side}" title="Comment on this line">+</button></td>
+        <td class="num">${l.newLine ?? ''}${commentable(side) ? `<button class="add-btn" data-action="compose" data-file="${esc(path)}" data-line="${line}" data-side="${side}" title="Comment on this line">+</button>` : ''}</td>
         <td class="code">${highlight(l.text, lang)}</td></tr>`);
       const here = threads.filter(
         (t) => !placed.has(t.id) && t.location.line === line && t.anchor.side === side && (side === 'old' || l.kind !== 'del'),
@@ -788,6 +1046,12 @@ const PR_TAGS = [
   },
 ];
 
+const PR_GROUPS = [
+  { group: 'repo', label: 'Repository' },
+  { group: 'branch', label: 'Branch', title: 'Put PRs with the same branch name together, across repositories' },
+  { group: 'none', label: 'None' },
+];
+
 const PR_COLUMNS = [
   { key: 'title', label: 'Pull request' },
   { key: 'repo', label: 'Repository', ungrouped: true },
@@ -821,22 +1085,25 @@ function renderDashboard() {
         <div class="dash-bar">
           <div id="dash-tabs" class="seg"></div>
           <div id="dash-tags" class="seg"></div>
-          <input id="pr-filter" class="filter" placeholder="Filter by title, repo, branch or person" autocomplete="off" />
-          <label class="check"><input type="checkbox" id="pr-group" data-action="pr-group" /> Group by repository</label>
+          <input id="pr-filter" class="filter" placeholder="Search titles, descriptions, comments, files, people…" autocomplete="off" />
+          <span class="hint">Group by</span>
+          <div id="dash-group" class="seg"></div>
           <span class="grow"></span>
           <span id="dash-status" class="hint"></span>
           <button class="btn small" data-action="pr-refresh">Refresh</button>
         </div>
+        <div id="dash-graph"></div>
         <div id="dash-table"></div>
       </div>`;
-    $('#pr-filter').value = state.prFilter;
   }
-  const list = state.prLists[state.prKind];
+  const graph = state.graph;
+  const list = graph ? graph.data : state.prLists[state.prKind];
+  if ($('#pr-filter').value !== filterText()) $('#pr-filter').value = filterText();
   $('#dash-tabs').innerHTML = PR_KINDS.map(({ kind, label }) => {
     const total = state.prLists[kind]?.total;
-    return `<button class="${kind === state.prKind ? 'on' : ''}" data-action="pr-kind" data-kind="${kind}">${label}${total !== undefined ? ` <span class="count">${total}</span>` : ''}</button>`;
+    return `<button class="${!graph && kind === state.prKind ? 'on' : ''}" data-action="pr-kind" data-kind="${kind}">${label}${total !== undefined ? ` <span class="count">${total}</span>` : ''}</button>`;
   }).join('');
-  const reviewing = state.prKind === 'review';
+  const reviewing = !graph && state.prKind === 'review';
   $('#dash-tags').hidden = !reviewing || !list;
   if (reviewing && list) {
     const count = (tag) => list.items.filter((p) => tag === 'all' || p.tags.includes(tag)).length;
@@ -845,32 +1112,209 @@ function renderDashboard() {
         `<button class="${tag === state.prTag ? 'on' : ''}" data-action="pr-tag" data-tag="${tag}" title="${esc(title)}">${label} <span class="count">${count(tag)}</span></button>`,
     ).join('');
   }
-  $('#pr-group').checked = state.prGroup;
-  $('#dash-status').textContent = state.prLoading ? 'Loading from GitHub…' : list ? `Updated ${relTime(list.fetchedAt)}` : '';
+  const groups = graph?.depth === 0 ? PR_GROUPS : graph ? [{ group: 'distance', label: 'Links away', title: 'How many links each PR is from the ones you started with' }, ...PR_GROUPS] : PR_GROUPS;
+  const grouping = graph ? graphGrouping() : state.prGroup;
+  $('#dash-group').innerHTML = groups.map(
+    ({ group, label, title }) => `<button class="${group === grouping ? 'on' : ''}" data-action="pr-group" data-group="${group}" title="${esc(title ?? '')}">${label}</button>`,
+  ).join('');
+  $('#dash-graph').innerHTML = graph ? graphBar(graph) : '';
+  if (list) searchText(list);
+  $('#dash-status').textContent = graph?.loading ? 'Following links on GitHub…' : !graph && state.prLoading ? 'Loading from GitHub…' : list ? `Updated ${relTime(list.fetchedAt)}` : '';
   $('#dash-table').innerHTML = !list
-    ? `<p class="empty">${state.prError ? esc(state.prError) : 'Loading pull requests from GitHub…'}</p>`
+    ? `<p class="empty">${esc((graph ? graph.error : state.prError) ?? (graph ? 'Finding connected pull requests. This takes a few seconds…' : 'Loading pull requests from GitHub…'))}</p>`
     : prTable(list);
+  syncSelection();
+}
+
+// ---------- selecting pull requests ----------
+
+/** Update the checkboxes and the selection bar in place, so a click keeps focus and scroll. */
+function syncSelection() {
+  for (const box of document.querySelectorAll('[data-action=pr-select]')) {
+    box.checked = state.selected.has(box.dataset.ref);
+    box.closest('tr').classList.toggle('selected', box.checked);
+  }
+  for (const box of document.querySelectorAll('[data-action=pr-select-all]')) {
+    const refs = refsUnder(box);
+    const on = refs.filter((r) => state.selected.has(r)).length;
+    box.checked = on > 0 && on === refs.length;
+    box.indeterminate = on > 0 && on < refs.length;
+  }
+  $('#dash-select').hidden = state.view !== 'prs' || state.selected.size === 0;
+  $('#select-count').textContent = `${state.selected.size} selected`;
+}
+
+/** The PRs a header checkbox covers: its group's, or the whole table's. */
+function refsUnder(box) {
+  return [...box.closest('tbody, table').querySelectorAll('[data-action=pr-select]')].map((b) => b.dataset.ref);
+}
+
+const selectAllBox = (label) => `<input type="checkbox" data-action="pr-select-all" aria-label="${esc(label)}" title="${esc(label)}" />`;
+
+/** Every PR loaded so far, by ref. */
+function loadedPrs() {
+  const lists = [...Object.values(state.prLists), state.graph?.data].filter(Boolean);
+  return new Map(lists.flatMap((l) => l.items).map((p) => [p.ref, p]));
+}
+
+const prUrl = (ref) => `https://github.com/${ref.replace(/\/(\d+)$/, '/pull/$1')}`;
+
+/** navigator.clipboard only exists on https and localhost; revu is usually opened over plain http. */
+async function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  const el = document.createElement('textarea');
+  el.value = text;
+  el.style.cssText = 'position:fixed;opacity:0';
+  document.body.append(el);
+  el.select();
+  const ok = document.execCommand('copy');
+  el.remove();
+  if (!ok) throw new Error('The browser did not allow copying');
+}
+
+// ---------- connected pull requests ----------
+
+const shortRef = (ref) => ref.replace(/^[^/]+\//, '').replace(/\/(\d+)$/, '#$1');
+const refLinks = (refs, max = 4) =>
+  refs.slice(0, max).map((r) => `<a href="#pr=${esc(r)}">${esc(shortRef(r))}</a>`).join(', ') +
+  (refs.length > max ? ` <span title="${esc(refs.slice(max).map(shortRef).join('\n'))}">and ${refs.length - max} more</span>` : '');
+
+/** What the connected view started from, and what it left out. */
+function graphBar({ refs, depth, data, loading }) {
+  if (depth === 0) {
+    const closed = data?.items.filter((p) => p.state !== 'OPEN').length;
+    const missing = data ? refs.length - data.items.length : 0;
+    return `<div class="graph-bar"><div class="row"><a href="${esc(listHash())}">← Back to the list</a>
+      <span class="grow">Only the ${refs.length} pull request${refs.length === 1 ? '' : 's'} you chose${missing ? ` (${missing} no longer found)` : ''} · pin it from ☆ Pinned to come back to it</span>
+      ${closed ? `<label class="check"><input type="checkbox" data-action="graph-open-only" ${state.graphOpenOnly ? 'checked' : ''} /> Open only (${closed} merged or closed)</label>` : ''}
+      <a class="btn small" href="${esc(graphHash(refs, 2))}">Show connected PRs</a></div></div>`;
+  }
+  const closed = data?.items.filter((p) => p.state !== 'OPEN').length;
+  const notes = [
+    ...(data?.hubs ?? []).map((h) => `${refLinks([h.ref])} has ${h.links} links, so they were not followed. Select it and show its connected PRs to see them.`),
+    data?.truncated ? `Stopped at ${data.items.length} pull requests.` : '',
+  ].filter(Boolean);
+  return `<div class="graph-bar">
+    <div class="row"><a href="${esc(listHash())}">← Back to the list</a>
+      <span class="grow">Connected to ${refLinks(refs, 6)}</span>
+      <span class="hint">Links away</span>
+      <div class="seg" title="How many links to follow from the selected PRs">${GRAPH_DEPTHS.map(
+        (n) => `<button class="${n === depth ? 'on' : ''}" data-action="graph-depth" data-depth="${n}" ${loading ? 'disabled' : ''}>${n}</button>`,
+      ).join('')}</div>
+      ${closed ? `<label class="check"><input type="checkbox" data-action="graph-open-only" ${state.graphOpenOnly ? 'checked' : ''} /> Open only (${closed} merged or closed)</label>` : ''}</div>
+    ${notes.map((n) => `<div class="hint">${n}</div>`).join('')}</div>`;
+}
+
+/** Why a PR is in the connected view. */
+function connections(p, { edges, items }) {
+  const parts = [];
+  const places = new Map();
+  for (const e of edges) if (e.kind === 'mention' && e.from === p.ref) places.set(e.places.join(' and '), [...(places.get(e.places.join(' and ')) ?? []), e.to]);
+  for (const [where, refs] of places) parts.push(`mentions ${refLinks(refs)}${where ? ` in ${where}` : ''}`);
+  const by = edges.filter((e) => e.kind === 'mention' && e.to === p.ref).map((e) => e.from);
+  if (by.length) parts.push(`mentioned by ${refLinks(by)}`);
+  if (edges.some((e) => e.kind === 'branch' && (e.from === p.ref || e.to === p.ref))) {
+    parts.push(`same branch as ${refLinks(items.filter((q) => q !== p && q.headRefName === p.headRefName).map((q) => q.ref))}`);
+  }
+  return parts.length ? `<div class="hint links">↔ ${parts.join(' · ')}</div>` : '';
+}
+
+// ---------- searching pull requests ----------
+
+/**
+ * The words of a search, lower case; "quoted words" stay together. Every one has to be
+ * somewhere in the PR. A pasted GitHub link finds that PR.
+ */
+function searchTerms(filter) {
+  return [...filter.toLowerCase().matchAll(/"([^"]+)"?|[^\s"]+/g)]
+    .map((m) => (m[1] ?? m[0]).trim().replace(/^https?:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+).*$/, '$1#$2'))
+    .filter(Boolean);
+}
+
+/** What a row already shows, so it can be searched without asking the server. */
+function rowText(p) {
+  return [
+    p.title, `${p.repo}#${p.number}`, p.headRefName, p.baseRefName, p.author, p.lastActivity.actor,
+    ...p.requested, ...p.assignees, ...p.reviewers.map((r) => r.login), ...p.tags,
+    p.isDraft ? 'draft' : '', p.conflicts ? 'conflicts' : '', (p.state ?? '').toLowerCase(),
+  ].join('\n').toLowerCase();
+}
+
+/** Ask the server which listed PRs have the terms in their text. Rows matching on their own show meanwhile. */
+function searchText(list) {
+  const filter = filterText().trim();
+  // One letter matches nearly every text.
+  const terms = searchTerms(filter).filter((t) => t.length > 1);
+  if (!terms.length) {
+    state.prSearch = null;
+    return;
+  }
+  const key = JSON.stringify([terms, list.kind, list.fetchedAt]);
+  const last = state.prSearch;
+  if (last?.key === key) return;
+  // A refreshed list keeps the old hits on screen until the new ones arrive.
+  const search = { key, terms, hits: last && last.terms.join('\n') === terms.join('\n') ? last.hits : {}, loading: true, error: null };
+  state.prSearch = search;
+  setTimeout(async () => {
+    if (state.prSearch !== search) return; // typed on
+    try {
+      const prs = list.items.map(({ ref, updatedAt }) => ({ ref, updatedAt }));
+      search.hits = (await api('/api/prs/search', { prs, terms })).hits;
+    } catch (err) {
+      search.error = err.message;
+    }
+    search.loading = false;
+    if (state.prSearch === search) renderDashboard();
+  }, 200);
+}
+
+/** Text hits for the terms a row does not show itself, or null when some term is nowhere in the PR. */
+function matchPr(p, terms) {
+  const shown = rowText(p);
+  const hits = [];
+  for (const term of terms) {
+    if (shown.includes(term)) continue;
+    const hit = state.prSearch?.hits[p.ref]?.find((h) => state.prSearch.terms[h.term] === term);
+    if (!hit) return null;
+    hits.push({ ...hit, text: term });
+  }
+  return hits;
+}
+
+function hitLine({ where, snippet, text }) {
+  const at = snippet.toLowerCase().indexOf(text);
+  return `<div class="hint hit">${esc(where)}: ${esc(snippet.slice(0, at))}<mark>${esc(snippet.slice(at, at + text.length))}</mark>${esc(snippet.slice(at + text.length))}</div>`;
+}
+
+/** What is narrowing the list: the search, the tag, Open only, or a mix. */
+function hiddenBy(list) {
+  const why = [
+    filterText().trim() && 'the search',
+    list.kind === 'review' && state.prTag !== 'all' && `the ${state.prTag} tag`,
+    list.kind === 'graph' && state.graphOpenOnly && 'Open only',
+  ].filter(Boolean);
+  return why.length > 1 ? `${why.slice(0, -1).join(', ')} and ${why.at(-1)}` : why[0] ?? 'the filters';
 }
 
 function prTable(list) {
-  const filter = state.prFilter.trim().toLowerCase();
+  const graph = list.kind === 'graph' ? list : null;
+  const grouping = graph ? graphGrouping() : state.prGroup;
+  const terms = searchTerms(filterText());
+  const matches = new Map(list.items.map((p) => [p.ref, matchPr(p, terms)]));
   const me = list.viewer;
   const tag = list.kind === 'review' ? state.prTag : 'all';
   const rows = list.items.filter(
     (p) =>
+      !(graph && state.graphOpenOnly && p.state !== 'OPEN') &&
       (tag === 'all' || p.tags.includes(tag)) &&
-      (!filter ||
-      [p.title, p.repo, p.headRefName, `#${p.number}`, p.author, ...p.requested, ...p.reviewers.map((r) => r.login)]
-        .join(' ')
-        .toLowerCase()
-        .includes(filter)),
+      matches.get(p.ref),
   );
   const reviewing = list.kind === 'review';
   const codegen = list.codegen?.count
     ? ` · ${list.codegen.count} code-gen PRs left out (<a href="${esc(list.codegen.url)}" target="_blank" rel="noopener">see them on GitHub ↗</a>)`
     : '';
   if (rows.length === 0) {
-    const why = list.items.length ? 'No pull requests match the filter.' : reviewing ? 'Nobody is waiting on your review.' : 'You have no open pull requests.';
+    const why = state.prSearch?.loading ? 'Searching descriptions, comments, files…' : list.partial ? 'No match yet. Still loading older pull requests…' : graph && !list.items.length ? 'GitHub has no such pull request.' : list.items.length ? `No pull requests match.${filterText().trim() ? ' <button class="btn small" data-action="pr-filter-clear">Clear search</button>' : ''}` : reviewing ? 'Nobody is waiting on your review.' : 'You have no open pull requests.';
     return `<p class="empty">${why}</p>${codegen ? `<p class="hint dash-count">${codegen.slice(3)}</p>` : ''}`;
   }
 
@@ -883,44 +1327,82 @@ function prTable(list) {
     return (va < vb ? -1 : va > vb ? 1 : 0) * sign || b.lastActivity.at.localeCompare(a.lastActivity.at);
   });
 
-  const columns = PR_COLUMNS.filter((c) => !(c.ungrouped && state.prGroup));
-  const span = columns.length + (reviewing ? 1 : 0);
-  const head = `<tr>${columns
+  const columns = PR_COLUMNS.filter((c) => !(c.ungrouped && grouping === 'repo'));
+  const span = columns.length + (reviewing ? 2 : 1);
+  const head = `<tr><th class="pick"><label>${selectAllBox('Select every PR shown')}</label></th>${columns
     .map((c) => {
       const on = c.key === key;
       return `<th class="${on ? 'sorted' : ''}"><button data-action="pr-sort" data-key="${c.key}">${c.label}${on ? (dir === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>`;
     })
     .join('')}${reviewing ? '<th></th>' : ''}</tr>`;
 
+  const row = (p) => prRow(p, { me, showRepo: grouping !== 'repo', reviewing, graph, hits: matches.get(p.ref) });
+  const group = (label, prs, title) =>
+    `<tbody><tr class="group"><td class="pick"><label>${selectAllBox(title)}</label></td><td colspan="${span - 1}">${label}</td></tr>${prs.map(row).join('')}</tbody>`;
   let body;
-  if (state.prGroup) {
+  if (grouping === 'distance') {
+    body = [...groupBy(rows, (p) => graph.distances[p.ref])]
+      .sort(([a], [b]) => a - b)
+      .map(([n, prs]) => {
+        const label = ['Immediate', 'One link away', 'Two links away', 'Three links away'][n];
+        return group(`<b>${label}</b> <span class="hint">${prs.length}${n === 0 ? ' · what you selected' : ''}</span>`, prs, `Select every PR under "${label}"`);
+      })
+      .join('');
+  } else if (grouping === 'branch') {
+    // Most branches have one PR; those share a group at the end instead of a header each.
+    const groups = [...groupBy(rows, (p) => p.headRefName)];
+    const single = groups.filter(([, prs]) => prs.length === 1).flatMap(([, prs]) => prs);
+    body = groups
+      .filter(([, prs]) => prs.length > 1)
+      .map(([branch, prs]) => group(`<b class="branch">${esc(branch)}</b> <span class="hint">${prs.length} pull requests</span>`, prs, `Select every PR on ${branch}`))
+      .join('');
+    if (single.length) body += group(`<b>Only PR on its branch</b> <span class="hint">${single.length}</span>`, single, 'Select these PRs');
+  } else if (grouping === 'repo') {
     // Groups appear in the order of their best row, so "by repository, then by date" falls out of the sort.
     body = [...groupBy(rows, (p) => p.repo)]
       .map(
         ([repo, prs]) =>
-          `<tr class="group"><td colspan="${span}"><b>${esc(repo)}</b> <span class="hint">${prs.length} open</span></td></tr>` +
-          prs.map((p) => prRow(p, { me, showRepo: false, reviewing })).join(''),
+          group(`<b>${esc(repo)}</b> <span class="hint">${prs.length} ${graph ? (graph.depth === 0 ? 'selected' : 'connected') : list.partial ? 'loaded so far' : 'open'}</span>${reviewing ? allPrsSwitch(list, repo) : ''}`, prs, `Select every PR in ${repo}`),
       )
       .join('');
   } else {
-    body = rows.map((p) => prRow(p, { me, showRepo: true, reviewing })).join('');
+    body = `<tbody>${rows.map(row).join('')}</tbody>`;
   }
 
-  const capped = list.total > list.items.length ? ` · showing the ${list.items.length} most recently updated of ${list.total}` : '';
-  const shown = rows.length === list.items.length ? `${rows.length} pull requests` : `${rows.length} of ${list.items.length} pull requests`;
-  return `<div class="hint dash-count">${shown}${capped}${codegen}</div>
-    <table class="prs"><thead>${head}</thead><tbody>${body}</tbody></table>`;
+  const capped = list.partial
+    ? ` · loading the rest of ${list.total}…`
+    : list.total > list.items.length
+      ? ` · GitHub only lists the newest ${list.items.length} of ${list.total}`
+      : '';
+  const searching = state.prSearch?.loading ? ' · searching descriptions, comments, files…' : state.prSearch?.error ? ` · could not search text: ${esc(state.prSearch.error)}` : '';
+  const hidden = list.items.length - rows.length;
+  const shown = hidden
+    ? `${rows.length} of ${list.items.length} pull requests · <b>${hidden} hidden</b> by ${hiddenBy(list)}${filterText().trim() ? ' <button class="btn small" data-action="pr-filter-clear">Clear search</button>' : ''}`
+    : `${rows.length} pull requests`;
+  return `<div class="hint dash-count">${shown}${searching}${capped}${codegen}</div>
+    <table class="prs"><thead>${head}</thead>${body}</table>`;
 }
 
-function prRow(p, { me, showRepo, reviewing }) {
+/** Switch on a repo header: list every open PR in the repo, not only the ones you are asked to review. */
+function allPrsSwitch(list, repo) {
+  const on = (list.allPrRepos ?? []).includes(repo);
+  const title = on ? 'Showing every open PR in this repo. Turn off to show only PRs you are asked to review.' : 'Also show open PRs in this repo that you are not asked to review';
+  return `<label class="all-prs ${on ? 'on' : ''}" title="${esc(title)}"><input type="checkbox" data-action="pr-all-repo" data-repo="${esc(repo)}" ${on ? 'checked' : ''} ${state.busy ? 'disabled' : ''} /> All PRs</label>`;
+}
+
+function prRow(p, { me, showRepo, reviewing, graph, hits }) {
   const label = `${p.repo}#${p.number}`;
   const stale = Date.now() - new Date(p.lastActivity.at).getTime() > 7 * 86400_000;
+  const closed = p.state && p.state !== 'OPEN' ? ` <span class="badge ${p.state.toLowerCase()}">${p.state.toLowerCase()}</span>` : '';
   return `<tr class="pr-row">
+    <td class="pick"><label><input type="checkbox" data-action="pr-select" data-ref="${esc(p.ref)}" aria-label="Select ${esc(label)}" /></label></td>
     <td class="pr-title">
-      <a href="#pr=${esc(p.ref)}">${esc(p.title)}</a>${p.isDraft ? ' <span class="badge">draft</span>' : ''}${p.tags.map((t) => ` <span class="tag ${t}">${t}</span>`).join('')}
-      <div class="hint">#${p.number}${reviewing ? ` by ${esc(person(p.author, me))}` : ''} · <span class="branch">${esc(p.headRefName)}</span> → ${esc(p.baseRefName)}
+      <a href="#pr=${esc(p.ref)}">${esc(p.title)}</a>${graph?.depth && graph.starts.includes(p.ref) ? ' <span class="badge" title="The connected PRs were found from this one">start</span>' : ''}${closed}${p.isDraft ? ' <span class="badge">draft</span>' : ''}${p.conflicts ? ' <span class="badge conflicts" title="GitHub cannot merge it into its base cleanly">conflicts</span>' : ''}${p.untagged ? ' <span class="badge" title="Listed because its repo shows all PRs; you are not asked to review it">not tagged</span>' : ''}${p.tags.map((t) => ` <span class="tag ${t}">${t}</span>`).join('')}
+      <div class="hint">#${p.number}${reviewing || graph ? ` by ${esc(person(p.author, me))}` : ''} · <span class="branch">${esc(p.headRefName)}</span> → ${esc(p.baseRefName)}
         · <span class="stat-add">+${p.additions}</span> <span class="stat-del">−${p.deletions}</span>
         · <a href="${esc(p.url)}" target="_blank" rel="noopener">GitHub ↗</a></div>
+      ${hits.map(hitLine).join('')}
+      ${graph ? connections(p, graph) : ''}
     </td>
     ${showRepo ? `<td class="repo-cell">${esc(p.repo.replace(/^[^/]+\//, ""))}<div class="hint">${esc(p.repo.split("/")[0])}</div></td>` : ''}
     <td class="nowrap" title="${esc(fullDate(p.createdAt))}">${relTime(p.createdAt)}</td>
@@ -964,6 +1446,7 @@ function taggedCell(p, me) {
   ]
     .filter(Boolean)
     .join('\n');
+  if (!p.requested.length && p.state && p.state !== 'OPEN') return '<span class="hint">—</span>';
   if (!p.requested.length) {
     return `<span class="${p.reviewers.length ? 'hint' : 'warn'}" title="${esc(tip)}">${p.reviewers.length ? '—' : 'Nobody'}</span>`;
   }
@@ -976,14 +1459,72 @@ function checksCell(checks) {
   return `<span class="ck ${checks}">${icon} ${text}</span>`;
 }
 
-function reviewDot(review) {
-  return `<span class="dot ${review}" title="${esc(REVIEW_LABELS[review] ?? review)}"></span>`;
-}
-
 /** A login as the viewer reads it. */
 function person(login, me) {
   if (!login) return 'someone';
   return login === me ? 'you' : login;
+}
+
+// ---------- local git: PR worktrees, base mode, merging the default branch ----------
+
+/** The base this browser diffs a worktree against; empty means origin's default branch. */
+const baseFor = (repoId) => storageGet(`revu.base.${repoId}`) ?? '';
+
+/**
+ * Comments anchor to the working tree (new side) or to HEAD (old side). In base mode the
+ * old side is the merge base, not HEAD, so it takes no new comments.
+ */
+const commentable = (side) => inPr() || side === 'new' || state.mode !== 'base';
+
+async function loadRefs(repoId) {
+  if (state.refs[repoId]) return;
+  state.refs[repoId] = { loading: true, refs: [], defaultBranch: null };
+  try {
+    state.refs[repoId] = await api(`/api/refs?repo=${encodeURIComponent(repoId)}`);
+  } catch (err) {
+    state.refs[repoId] = { refs: [], defaultBranch: null, error: err.message };
+  }
+  if (state.view === 'local' && state.repoId === repoId) renderMain();
+}
+
+/** Base picker (in base mode) and the merge button, above a worktree's diff. */
+function localBar() {
+  const repo = state.repos.find((r) => r.id === state.repoId);
+  if (!repo) return '';
+  const info = state.refs[repo.id];
+  if (!info) loadRefs(repo.id);
+  const def = info?.defaultBranch;
+  const base =
+    state.mode === 'base'
+      ? `<label class="hint" for="base-input">Base</label>
+        <input id="base-input" class="base-input" list="base-refs" value="${esc(baseFor(repo.id))}" placeholder="${esc(def ? `origin/${def}` : 'origin/main')}" autocomplete="off" spellcheck="false" />
+        <datalist id="base-refs">${(info?.refs ?? []).map((r) => `<option value="${esc(r)}"></option>`).join('')}</datalist>
+        <span class="hint">${state.data?.base ? `diffing against the merge base with ${esc(state.data.base)}` : ''} · only in this browser</span>`
+      : '';
+  const canMerge = repo.branch && def && repo.branch !== def;
+  const merge = canMerge
+    ? `<button class="btn small" data-action="merge-default" ${state.busy ? 'disabled' : ''} title="Fetch origin/${esc(def)} and merge it into ${esc(repo.branch)}. Nothing is pushed.">Merge origin/${esc(def)}</button>`
+    : '';
+  return base || merge ? `<div class="toolbar local-bar">${base}<span class="grow"></span>${merge}</div>` : '';
+}
+
+/** "Check out locally" on a PR, or a link to the worktree that already has its branch. */
+function prLocalButton(pr) {
+  const key = state.prRef;
+  const local = state.prLocal[key];
+  if (local === undefined) {
+    state.prLocal[key] = 'loading';
+    const q = `pr=${encodeURIComponent(key)}&head=${encodeURIComponent(pr.headRefName)}&cross=${pr.isCrossRepository ? 1 : 0}`;
+    api(`/api/pr/local?${q}`)
+      .then((r) => (state.prLocal[key] = r))
+      .catch(() => (state.prLocal[key] = { clone: null, repo: null }))
+      .finally(() => inPr() && state.prRef === key && renderMain());
+    return '';
+  }
+  if (local === 'loading') return '';
+  if (local.repo) return `<a class="btn small" href="#repo=${encodeURIComponent(local.repo)}" title="This branch is checked out locally">Open local worktree</a>`;
+  if (!local.clone) return `<button class="btn small" disabled title="No clone of ${esc(pr.repo)} under revu's folders">Check out locally</button>`;
+  return `<button class="btn small" data-action="pr-checkout" ${state.busy ? 'disabled' : ''} title="Fetch ${esc(pr.headRefName)} into ${esc(local.clone)}/.worktrees/">Check out locally</button>`;
 }
 
 function renderPrHeader(pr) {
@@ -992,12 +1533,256 @@ function renderPrHeader(pr) {
     <div class="pr-head">
       <div class="row">
         <h2 class="grow">${esc(pr.title)} <span class="hint">#${pr.number}</span></h2>
+        ${pr.conflicts ? `<button class="btn small danger" data-action="pr-resolve" ${state.busy ? 'disabled' : ''} title="Check the branch out locally, merge ${esc(pr.baseRefName)} into it and resolve the conflicts here">Resolve conflicts locally</button>` : ''}
+        ${prLocalButton(pr)}
+        <button class="btn small" data-action="pr-copy-link" data-url="${esc(pr.url)}" title="${esc(pr.url)}">Copy link</button>
         <a class="btn small" href="${esc(pr.url)}" target="_blank" rel="noopener">Open on GitHub ↗</a>
       </div>
-      <div class="hint">${pr.isDraft ? '<span class="badge">draft</span> ' : ''}${closed}<b>${esc(pr.author ?? 'ghost')}</b> wants to merge
+      <div class="hint">${pr.isDraft ? '<span class="badge">draft</span> ' : ''}${pr.conflicts ? `<span class="badge conflicts" title="GitHub cannot merge it into ${esc(pr.baseRefName)} cleanly">conflicts</span> ` : ''}${closed}<b>${esc(pr.author ?? 'ghost')}</b> wants to merge
         <code>${esc(pr.headRefName)}</code> into <code>${esc(pr.baseRefName)}</code> · ${esc(pr.repo)} · opened ${relTime(pr.createdAt)} · ${reviewLabel(pr.review)}</div>
+      ${reviewersRow(pr)}
       ${pr.body.trim() ? `<details class="pr-body"><summary>Description</summary><div class="msg-body">${md(pr.body)}</div></details>` : ''}
     </div>`;
+}
+
+// ---------- asking for reviews ----------
+
+const REVIEWED = { APPROVED: ['✓', 'approved'], CHANGES_REQUESTED: ['✗', 'changes_requested'], COMMENTED: ['💬', 'commented'], DISMISSED: ['–', 'none'] };
+const isBotLogin = (login) => /\[bot\]$|^github-actions$|^copilot/i.test(login);
+
+/** Who is asked, who has reviewed, and the button to ask someone else. */
+function reviewersRow(pr) {
+  const asked = pr.requestedReviewers.map(
+    (r) => `<span class="chip ${r.kind === 'team' ? 'team' : ''}" title="${esc(`${r.name ?? r.login}: review requested`)}">${esc(r.kind === 'team' ? r.login.split('/')[1] : r.login)}
+      <button class="chip-x" data-action="reviewer-remove" data-kind="${r.kind}" data-login="${esc(r.login)}" title="Withdraw the request" ${state.busy ? 'disabled' : ''}>×</button></span>`,
+  );
+  const done = pr.reviewedBy
+    .filter((r) => !isBotLogin(r.login))
+    .map((r) => {
+      const [icon, cls] = REVIEWED[r.state] ?? ['', 'none'];
+      return `<span class="chip rv ${cls}" title="${esc(`${r.login}: ${r.state.toLowerCase().replace('_', ' ')}`)}">${icon} ${esc(r.login)}</span>`;
+    });
+  return `<div class="reviewers-row"><span class="hint">Reviewers</span>${[...asked, ...done].join('') || '<span class="hint">none yet</span>'}
+    <span class="picker-anchor"><button class="btn small" data-action="reviewer-picker" ${state.busy ? 'disabled' : ''}>+ Request review</button><div id="reviewer-picker"></div></span></div>`;
+}
+
+/**
+ * Who to offer before anything is typed: GitHub's suggestions, then the people and teams who
+ * review your other PRs, most often first. Teams only from this PR's organization.
+ */
+function reviewerSuggestions(pr) {
+  const me = state.data?.me?.name ?? state.prLists.authored?.viewer;
+  const taken = new Set([pr.author, me, ...pr.requestedReviewers.map((r) => r.login)].filter(Boolean));
+  const counts = new Map();
+  for (const p of state.prLists.authored?.items ?? []) {
+    for (const login of [...p.requested, ...p.reviewers.map((r) => r.login)]) counts.set(login, (counts.get(login) ?? 0) + 1);
+  }
+  const org = pr.repo.split('/')[0];
+  const recent = [...counts]
+    .sort((a, b) => b[1] - a[1])
+    .map(([login]) => login)
+    .filter((login) => (login.includes('/') ? login.startsWith(`${org}/`) : !isBotLogin(login)))
+    .map((login) => ({ kind: login.includes('/') ? 'team' : 'user', login, name: null, why: 'reviews your PRs' }));
+  const seen = new Set();
+  return [...pr.suggestedReviewers.map((r) => ({ ...r, why: 'suggested by GitHub' })), ...recent]
+    .filter((r) => !taken.has(r.login) && !seen.has(r.login) && seen.add(r.login))
+    .slice(0, 10);
+}
+
+/**
+ * What the picker works on. For the selection there is no one PR, so people are looked up in
+ * the first selected PR's repo and teams in its organization.
+ */
+function pickerTarget() {
+  if (state.picker?.scope === 'selection') {
+    const refs = [...state.selected];
+    const [owner, repo] = (refs[0] ?? '').split('/');
+    return { ref: refs[0], pr: { author: null, requestedReviewers: [], suggestedReviewers: [], repo: `${owner}/${repo}` } };
+  }
+  return { ref: state.prRef, pr: state.data?.pr };
+}
+
+/** The request-review picker, under the button that opened it. The input is made once, so typing keeps focus. */
+function renderPicker() {
+  for (const id of ['reviewer-picker', 'bulk-picker']) {
+    const other = document.getElementById(id);
+    if (other && !(state.picker && (state.picker.scope === 'selection') === (id === 'bulk-picker'))) other.innerHTML = '';
+  }
+  const p = state.picker;
+  if (!p) return;
+  const host = $(p.scope === 'selection' ? '#bulk-picker' : '#reviewer-picker');
+  const { ref, pr } = pickerTarget();
+  if (!host || !ref || !pr) return;
+  if (!host.querySelector('#reviewer-q')) {
+    host.innerHTML = `<div class="popover picker">${p.scope === 'selection' ? '<div class="hint">Asks on every selected open PR</div>' : ''}<input id="reviewer-q" class="filter" placeholder="Search people and teams" autocomplete="off" spellcheck="false" /><div id="reviewer-results"></div></div>`;
+    host.querySelector('#reviewer-q').value = p.q;
+    host.querySelector('#reviewer-q').focus();
+  }
+  const taken = new Set(pr.requestedReviewers.map((r) => r.login));
+  const typed = p.q.trim();
+  const list = typed ? (p.results ?? []).filter((r) => !taken.has(r.login)) : reviewerSuggestions(pr);
+  const note = p.error ? esc(p.error) : typed && p.loading ? 'Searching…' : typed ? (list.length ? '' : 'Nobody matches.') : list.length ? 'Suggestions' : 'Type a name or login.';
+  host.querySelector('#reviewer-results').innerHTML =
+    (note ? `<div class="hint">${note}</div>` : '') +
+    list
+      .map(
+        (r) => `<button class="side-item" data-action="reviewer-add" data-kind="${r.kind}" data-login="${esc(r.login)}" ${state.busy ? 'disabled' : ''}>
+          <span class="name">${r.kind === 'team' ? '👥 ' : ''}${esc(r.kind === 'team' ? r.login.split('/')[1] : r.login)}${r.name ? ` <span class="sub">${esc(r.name)}</span>` : ''}</span>${r.why ? `<span class="hint">${esc(r.why)}</span>` : ''}</button>`,
+      )
+      .join('');
+}
+
+let pickerTimer = null;
+function pickerSearch(q) {
+  state.picker.q = q;
+  clearTimeout(pickerTimer);
+  if (!q.trim()) return renderPicker();
+  state.picker.loading = true;
+  renderPicker();
+  const picker = state.picker;
+  pickerTimer = setTimeout(async () => {
+    try {
+      const { reviewers } = await api(`/api/pr/reviewers?pr=${encodeURIComponent(pickerTarget().ref)}&q=${encodeURIComponent(q.trim())}`);
+      if (picker.q === q) Object.assign(picker, { results: reviewers, error: null });
+    } catch (err) {
+      picker.error = err.message;
+    }
+    picker.loading = false;
+    if (state.picker === picker) renderPicker();
+  }, 250);
+}
+
+// ---------- acting on selected pull requests ----------
+
+/** What each bulk action does, and which selected PRs it applies to. There is no merge. */
+const BULK = {
+  approve: {
+    label: 'Approve selected',
+    verb: 'Approve',
+    done: 'Approved',
+    note: 'GitHub does not let you approve your own pull requests.',
+    applies: (p, me) => p.state === 'OPEN' && p.author !== me,
+    why: 'merged, closed or yours',
+  },
+  ready: {
+    label: 'Mark selected ready for review',
+    verb: 'Mark ready for review',
+    done: 'Marked ready',
+    note: 'Takes drafts out of draft; GitHub notifies their reviewers.',
+    applies: (p) => p.state === 'OPEN' && p.isDraft,
+    why: 'not drafts',
+  },
+  close: {
+    label: 'Close selected',
+    verb: 'Close',
+    done: 'Closed',
+    note: 'Closes without merging. They can be reopened on GitHub.',
+    applies: (p) => p.state === 'OPEN',
+    why: 'already merged or closed',
+  },
+};
+
+/** The selected PRs an action applies to, and how many it skips. PRs not loaded here are tried and left to GitHub. */
+function bulkTargets(action) {
+  const loaded = loadedPrs();
+  const me = state.prLists.authored?.viewer ?? state.prLists.review?.viewer;
+  const refs = [...state.selected];
+  const targets = refs.filter((r) => !loaded.has(r) || BULK[action].applies(loaded.get(r), me));
+  return { targets, skipped: refs.length - targets.length };
+}
+
+function renderBulkMenu() {
+  const host = $('#bulk-menu');
+  if (!host) return;
+  host.innerHTML = !state.bulkMenu
+    ? ''
+    : `<div class="popover bulk-menu" role="menu">${Object.entries(BULK)
+        .map(([action, a]) => {
+          const { targets, skipped } = bulkTargets(action);
+          return `<button class="side-item" role="menuitem" data-action="bulk-act" data-act="${action}" ${targets.length && !state.busy ? '' : 'disabled'}>
+            <span class="name">${a.label} <span class="count">${targets.length}</span></span>
+            <span class="hint">${a.note}${skipped ? ` Skips ${skipped} ${a.why}.` : ''}</span></button>`;
+        })
+        .join('')}</div>`;
+}
+
+/** Run a bulk action on the selected PRs it applies to, after a confirmation that lists them. */
+async function bulkAct(action) {
+  const a = BULK[action];
+  const { targets, skipped } = bulkTargets(action);
+  state.bulkMenu = false;
+  renderBulkMenu();
+  if (state.busy || !targets.length) return;
+  const n = `${targets.length} pull request${targets.length === 1 ? '' : 's'}`;
+  if (!confirm(`${a.verb} ${n} on GitHub? ${a.note}${skipped ? ` ${skipped} ${a.why} are skipped.` : ''}\n\n${targets.map(shortRef).join('\n')}`)) return;
+  state.busy = true;
+  toast(`${a.verb}: ${n}…`);
+  try {
+    const { results } = await api('/api/prs/bulk', { action, prs: targets });
+    const failed = results.filter((r) => r.error);
+    toast(
+      `${a.done} ${results.length - failed.length} of ${results.length}.` +
+        (failed.length ? ` Failed on ${failed.map((f) => `${shortRef(f.ref)} (${f.error})`).join('; ')}.` : '') +
+        (skipped ? ` Skipped ${skipped} ${a.why}.` : ''),
+      failed.length ? 12000 : 5000,
+    );
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    state.busy = false;
+  }
+  // The lists rebuild on the server and arrive on the event stream; the connected view reloads here.
+  if (state.graph) loadGraph(state.graph.refs, state.graph.depth, true);
+}
+
+/** Ask someone to review every selected open PR, after a confirmation; merged and closed ones are skipped. */
+async function requestOnSelection(reviewer) {
+  if (state.busy) return;
+  const loaded = loadedPrs();
+  const refs = [...state.selected];
+  const open = refs.filter((r) => (loaded.get(r)?.state ?? 'OPEN') === 'OPEN');
+  const skipped = refs.length - open.length;
+  const who = reviewer.kind === 'team' ? `the ${reviewer.login.split('/')[1]} team` : reviewer.login;
+  if (!open.length) return toast('None of the selected pull requests is open');
+  const list = open.map(shortRef).join('\n');
+  if (!confirm(`Ask ${who} to review ${open.length} pull request${open.length === 1 ? '' : 's'}? GitHub notifies them.${skipped ? ` ${skipped} merged or closed are skipped.` : ''}\n\n${list}`)) return;
+  state.busy = true;
+  state.picker = null;
+  renderPicker();
+  toast(`Asking ${who} on ${open.length} pull request${open.length === 1 ? '' : 's'}…`);
+  try {
+    const { results } = await api('/api/prs/reviewers', { prs: open, reviewers: [reviewer] });
+    const failed = results.filter((r) => r.error);
+    const done = results.length - failed.length;
+    toast(
+      `Asked ${who} on ${done} of ${results.length}.` +
+        (failed.length ? ` Failed on ${failed.map((f) => `${shortRef(f.ref)} (${f.error})`).join('; ')}.` : '') +
+        (skipped ? ` Skipped ${skipped} merged or closed.` : ''),
+      failed.length ? 12000 : 5000,
+    );
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    state.busy = false;
+  }
+}
+
+/** Ask someone to review, or withdraw the request, on GitHub; then reload the PR. */
+async function changeReviewers(reviewer, remove) {
+  if (state.busy) return;
+  state.busy = true;
+  const who = reviewer.kind === 'team' ? `the ${reviewer.login.split('/')[1]} team` : reviewer.login;
+  try {
+    await api('/api/pr/reviewers', { pr: state.prRef, reviewers: [reviewer], remove });
+    toast(remove ? `Withdrew the review request to ${who}` : `Asked ${who} to review`);
+    if (!remove) state.picker = null;
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    state.busy = false;
+  }
+  await refresh({ repos: false });
+  renderPicker();
 }
 
 // ---------- events ----------
@@ -1010,6 +1795,19 @@ document.addEventListener('click', async (e) => {
       state.reviewOpen = false;
       renderChrome();
     }
+    if (state.bulkMenu && !e.target.closest('.bulk-menu')) {
+      state.bulkMenu = false;
+      renderBulkMenu();
+    }
+    if (state.picker && !e.target.closest('.picker')) {
+      state.picker = null;
+      renderPicker();
+    }
+    if (state.pinsOpen && !e.target.closest('.pins')) {
+      state.pinsOpen = false;
+      state.renamingPin = null;
+      renderPins();
+    }
     return;
   }
   const d = el.dataset;
@@ -1017,7 +1815,7 @@ document.addEventListener('click', async (e) => {
     case 'pr-kind':
       state.prKind = d.kind;
       storageSet('revu.prKind', d.kind);
-      location.hash = d.kind === 'review' ? 'prs=review' : 'prs';
+      location.hash = listHash(d.kind);
       break;
     case 'pr-sort': {
       const same = state.prSort.key === d.key;
@@ -1026,21 +1824,191 @@ document.addEventListener('click', async (e) => {
       state.prSort = { key: d.key, dir: same ? (state.prSort.dir === 'asc' ? 'desc' : 'asc') : firstDir };
       storageSet('revu.prSort', JSON.stringify(state.prSort));
       renderMain();
+      syncHash();
       break;
     }
     case 'pr-tag':
       state.prTag = d.tag;
       storageSet('revu.prTag', d.tag);
       renderDashboard();
+      syncHash();
       break;
     case 'pr-group':
-      state.prGroup = !state.prGroup;
-      storageSet('revu.prGroup', state.prGroup ? 'on' : 'off');
+      if (state.graph) state.graphGroup = d.group;
+      else {
+        state.prGroup = d.group;
+        storageSet('revu.prGroup', d.group);
+      }
       renderMain();
+      syncHash();
       break;
+    case 'pr-select':
+      el.checked ? state.selected.add(d.ref) : state.selected.delete(d.ref);
+      syncSelection();
+      break;
+    case 'pr-select-all':
+      for (const ref of refsUnder(el)) el.checked ? state.selected.add(ref) : state.selected.delete(ref);
+      syncSelection();
+      break;
+    case 'pr-select-none':
+      state.selected.clear();
+      syncSelection();
+      break;
+    case 'pr-select-branch': {
+      const loaded = loadedPrs();
+      const branches = new Set([...state.selected].map((r) => loaded.get(r)?.headRefName).filter(Boolean));
+      const before = state.selected.size;
+      const list = state.graph ? state.graph.data : state.prLists[state.prKind];
+      for (const p of list?.items ?? []) if (branches.has(p.headRefName)) state.selected.add(p.ref);
+      const added = state.selected.size - before;
+      toast(added ? `Selected ${added} more on the same branch` : 'No other PR in this list has the same branch name');
+      syncSelection();
+      break;
+    }
+    case 'pr-copy':
+      try {
+        await copyText([...state.selected].map(prUrl).join('\n'));
+        toast(`Copied ${state.selected.size} link${state.selected.size === 1 ? '' : 's'}`);
+      } catch (err) {
+        toast(err.message);
+      }
+      break;
+    case 'pr-filter-clear':
+      if (state.graph) state.graphFilter = '';
+      else state.prFilter = '';
+      renderDashboard();
+      syncHash();
+      $('#pr-filter').focus();
+      break;
+    case 'pr-copy-link':
+      try {
+        await copyText(d.url);
+        toast('Copied the link');
+      } catch (err) {
+        toast(err.message);
+      }
+      break;
+    case 'pr-only':
+      if (state.selected.size > 50) toast('Select at most 50 pull requests to show on their own');
+      else {
+        state.graphFilter = '';
+        location.hash = graphHash([...state.selected], 0);
+      }
+      break;
+    case 'graph-depth':
+      location.hash = graphViewHash(Number(d.depth));
+      break;
+    case 'pr-graph':
+      if (state.selected.size > 50) toast('Select at most 50 pull requests to show what they connect to');
+      else {
+        state.graphFilter = '';
+        location.hash = graphHash([...state.selected]);
+      }
+      break;
+    case 'graph-open-only':
+      state.graphOpenOnly = el.checked;
+      renderDashboard();
+      syncHash();
+      break;
+    case 'pr-resolve': {
+      e.preventDefault();
+      const pr = state.data?.pr;
+      if (state.busy || !pr || !confirm(`Check out ${pr.headRefName} locally and merge origin/${pr.baseRefName} into it? Conflicts stay in the worktree for you to resolve; nothing is pushed.`)) return;
+      state.busy = true;
+      renderMain();
+      try {
+        toast(`Merging origin/${pr.baseRefName}…`);
+        const r = await api('/api/pr/resolve-start', { pr: state.prRef });
+        state.prLocal[state.prRef] = { clone: true, repo: r.repo };
+        state.repos = [];
+        toast(r.message);
+        location.hash = r.conflicts.length ? `resolve=${encodeURIComponent(r.repo)}` : `repo=${encodeURIComponent(r.repo)}`;
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        state.busy = false;
+        renderMain();
+      }
+      break;
+    }
+    case 'rs-claude':
+    case 'rs-claude-stop':
+    case 'rs-finish':
+    case 'rs-abort':
+    case 'rs-write':
+    case 'rs-mark':
+    case 'rs-help':
+      e.preventDefault();
+      await resolverAction(d.action);
+      break;
+    case 'rs-file':
+      resolverSelect(d.fileIdx);
+      break;
+    case 'rs-conflict':
+      if (!e.target.closest('textarea')) resolverSelect(undefined, d.conflictIdx);
+      break;
+    case 'pr-checkout': {
+      if (state.busy) return;
+      state.busy = true;
+      renderMain();
+      try {
+        toast('Fetching the branch…');
+        const r = await api('/api/pr/checkout', { pr: state.prRef });
+        state.prLocal[state.prRef] = { clone: true, repo: r.repo };
+        state.repos = [];
+        toast(r.created ? `Checked out ${r.branch} at ${r.path}` : `${r.branch} is already checked out at ${r.path}`);
+        location.hash = `repo=${encodeURIComponent(r.repo)}`;
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        state.busy = false;
+        renderMain();
+      }
+      break;
+    }
+    case 'merge-default': {
+      const repo = state.repos.find((r) => r.id === state.repoId);
+      const def = state.refs[state.repoId]?.defaultBranch;
+      if (state.busy || !repo || !confirm(`Fetch origin/${def} and merge it into ${repo.branch}? Nothing is pushed.`)) return;
+      state.busy = true;
+      renderMain();
+      try {
+        toast(`Merging origin/${def}…`);
+        const r = await api('/api/worktree/merge-default', { repo: repo.id });
+        toast(r.message);
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        state.busy = false;
+        renderMain();
+      }
+      break;
+    }
     case 'pr-refresh':
+      if (state.graph) {
+        await loadGraph(state.graph.refs, state.graph.depth, true);
+        break;
+      }
       await loadPrs({ force: true });
       break;
+    case 'pr-all-repo': {
+      if (state.busy) return;
+      const on = el.checked;
+      state.busy = true;
+      try {
+        await api('/api/prs/all-repos', { repo: d.repo, on });
+        toast(on ? `Showing all open PRs in ${d.repo}` : `Showing only PRs you are asked to review in ${d.repo}`);
+        // The server starts a rebuild after the change; this load waits for it.
+        await loadPrs();
+      } catch (err) {
+        el.checked = !on;
+        toast(err.message);
+      } finally {
+        state.busy = false;
+      }
+      break;
+    }
     case 'pr-approve': {
       e.preventDefault();
       if (state.busy || !confirm(`Approve ${d.label} on GitHub?`)) return;
@@ -1049,7 +2017,8 @@ document.addEventListener('click', async (e) => {
         toast('Approving on GitHub…');
         await api('/api/pr/review/submit', { pr: d.pr, verdict: 'approve', summary: '' });
         toast(`Approved ${d.label}`);
-        await loadPrs({ force: true });
+        // The whole list takes a while to rebuild; do not hold up the next approval for it.
+        loadPrs({ quiet: true });
       } catch (err) {
         toast(err.message);
       } finally {
@@ -1101,6 +2070,12 @@ document.addEventListener('click', async (e) => {
       state.collapsedFiles.clear();
       for (const f of fileEntries()) state.openedFiles.add(f.path);
       render();
+      break;
+    case 'fold-section':
+      state.foldedSections.has(d.section) ? state.foldedSections.delete(d.section) : state.foldedSections.add(d.section);
+      storageSet('revu.folded', [...state.foldedSections].join(','));
+      renderSidebar();
+      document.querySelector(`[data-section=${d.section}]`)?.focus();
       break;
     case 'toggle-dir':
       state.collapsedDirs.has(d.dir) ? state.collapsedDirs.delete(d.dir) : state.collapsedDirs.add(d.dir);
@@ -1178,6 +2153,47 @@ document.addEventListener('click', async (e) => {
       state.expanded.has(d.thread) ? state.expanded.delete(d.thread) : state.expanded.add(d.thread);
       render();
       break;
+    case 'bulk-menu':
+      state.bulkMenu = !state.bulkMenu;
+      renderBulkMenu();
+      break;
+    case 'bulk-act':
+      await bulkAct(d.act);
+      break;
+    case 'reviewer-picker':
+    case 'bulk-picker': {
+      const scope = d.action === 'bulk-picker' ? 'selection' : 'pr';
+      state.picker = state.picker?.scope === scope ? null : { scope, q: '', results: null, loading: false, error: null };
+      renderPicker();
+      break;
+    }
+    case 'reviewer-add':
+      if (state.picker?.scope === 'selection') {
+        await requestOnSelection({ kind: d.kind, login: d.login });
+        break;
+      }
+      await changeReviewers({ kind: d.kind, login: d.login }, false);
+      break;
+    case 'reviewer-remove':
+      await changeReviewers({ kind: d.kind, login: d.login }, d.action === 'reviewer-remove');
+      break;
+    case 'pins-toggle':
+      state.pinsOpen = !state.pinsOpen;
+      state.renamingPin = null;
+      if (state.pinsOpen) loadPins();
+      renderPins();
+      break;
+    case 'pin-open':
+      e.preventDefault();
+      openPin(state.pins.find((p) => p.id === d.pin));
+      break;
+    case 'pin-add':
+    case 'pin-update':
+    case 'pin-rename':
+    case 'pin-rename-save':
+    case 'pin-delete':
+      await pinAction(d.action, d.pin);
+      break;
     case 'review-toggle':
       state.reviewOpen = !state.reviewOpen;
       renderChrome();
@@ -1211,20 +2227,57 @@ async function submitReview() {
   });
 }
 
+// The base input commits on Enter, blur or a pick from its list.
+document.addEventListener('change', async (e) => {
+  if (e.target.id !== 'base-input' || !state.repoId) return;
+  const value = e.target.value.trim();
+  if (value) storageSet(`revu.base.${state.repoId}`, value);
+  else localStorage.removeItem(`revu.base.${state.repoId}`);
+  try {
+    await refresh({ repos: false });
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
 document.addEventListener('input', (e) => {
   const key = e.target.dataset?.draft;
   if (key) state.drafts[key] = e.target.type === 'checkbox' ? e.target.checked : e.target.type === 'radio' ? e.target.value : e.target.value;
   if (e.target.id === 'pr-filter') {
-    state.prFilter = e.target.value;
+    if (state.graph) state.graphFilter = e.target.value;
+    else state.prFilter = e.target.value;
     renderDashboard();
+    syncHash();
   }
+  if (e.target.id === 'reviewer-q') pickerSearch(e.target.value);
   if (e.target.id === 'repo-filter') {
-    state.repoFilter = e.target.value;
+    if (inPr()) state.fileFilter = e.target.value;
+    else state.repoFilter = e.target.value;
     renderSidebar();
   }
 });
 
 document.addEventListener('keydown', (e) => {
+  if (e.target.classList?.contains('pin-name') && e.key === 'Enter') {
+    pinAction('pin-rename-save', e.target.dataset.pin);
+    return;
+  }
+  if (e.key === 'Escape' && state.bulkMenu) {
+    state.bulkMenu = false;
+    renderBulkMenu();
+    return;
+  }
+  if (e.key === 'Escape' && state.picker) {
+    state.picker = null;
+    renderPicker();
+    return;
+  }
+  if (e.key === 'Escape' && state.pinsOpen) {
+    state.pinsOpen = false;
+    state.renamingPin = null;
+    renderPins();
+    return;
+  }
   if (e.target.tagName !== 'TEXTAREA') return;
   if (e.key === 'Escape') {
     if (state.composer && e.target.closest('.composer')) state.composer = null;
@@ -1240,14 +2293,30 @@ document.addEventListener('keydown', (e) => {
 // ---------- live updates ----------
 
 function connect() {
-  const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+  const es = new EventSource('/api/events');
   const live = $('#live');
   es.onopen = () => live.classList.add('on');
   es.onerror = () => live.classList.remove('on');
   let diffTimer = null;
   let reposTimer = null;
   es.onmessage = (msg) => {
-    const { repo } = JSON.parse(msg.data);
+    const data = JSON.parse(msg.data);
+    // The server rebuilt a PR list; fetch it unless this page already has that build.
+    if (data.prs) {
+      if (state.prLists[data.prs]?.fetchedAt !== data.fetchedAt) loadPrs({ kind: data.prs, quiet: true });
+      return;
+    }
+    if (data.pins) {
+      loadPins();
+      return;
+    }
+    if (data.claude) {
+      resolverEvent(data.claude);
+      toast('Claude finished working on the conflicts');
+      return;
+    }
+    const { repo } = data;
+    resolverEvent(repo);
     if (state.view === 'local' && repo === state.repoId) {
       clearTimeout(diffTimer);
       diffTimer = setTimeout(() => refresh({ repos: false }), 50);
@@ -1391,12 +2460,12 @@ const basename = (p) => p.split('/').pop();
 const dirname = (p) => p.split('/').slice(0, -1).join('/');
 const cssId = (p) => p.replace(/[^\w-]/g, '_');
 
-function toast(message) {
+function toast(message, ms = 4000) {
   const el = $('#toast');
   el.textContent = message;
   el.hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (el.hidden = true), 4000);
+  toast.timer = setTimeout(() => (el.hidden = true), ms);
 }
 
 function readJson(raw) {
@@ -1423,6 +2492,10 @@ function storageSet(key, value) {
 
 // ---------- routing ----------
 //   #prs, #prs=review     the pull request dashboard (the default)
+//   #prs=…&graph=owner/repo/1,owner/repo/2
+//                         the PRs connected to those
+//   #prs=…&set=owner/repo/1,owner/repo/2
+//                         only those PRs (the connected view at depth 0)
 //   #pr=owner/repo/123    one pull request
 //   #local, #repo=<id>    uncommitted changes in a worktree
 
@@ -1430,9 +2503,26 @@ function parseRoute() {
   const raw = location.hash.slice(1);
   const p = new URLSearchParams(raw);
   if (p.get('pr')) return { view: 'pr', prRef: p.get('pr') };
+  if (p.get('resolve')) return { view: 'resolve', repoId: p.get('resolve') };
   if (p.get('repo')) return { view: 'local', repoId: p.get('repo') };
   if (raw === 'local') return { view: 'local' };
-  if (p.has('prs')) return { view: 'prs', prKind: p.get('prs') === 'review' ? 'review' : 'authored' };
+  if (p.has('prs')) {
+    const only = (p.get('set') ?? '').split(',').filter(Boolean);
+    const graph = only.length ? only : (p.get('graph') ?? '').split(',').filter(Boolean);
+    const depth = only.length ? 0 : [1, 2, 3].includes(Number(p.get('depth'))) ? Number(p.get('depth')) : 2;
+    const [key, dir] = (p.get('sort') ?? '').split('-');
+    return {
+      view: 'prs',
+      prKind: p.get('prs') === 'review' ? 'review' : 'authored',
+      graph: graph.length ? graph : null,
+      depth,
+      q: p.get('q') ?? '',
+      group: GROUPS.includes(p.get('group')) ? p.get('group') : null,
+      open: p.get('open') === '1',
+      tag: PR_TAGS.some((t) => t.tag === p.get('tag')) ? p.get('tag') : null,
+      sort: PR_SORT_VALUES[key] && ['asc', 'desc'].includes(dir) ? { key, dir } : null,
+    };
+  }
   return { view: 'prs' };
 }
 
@@ -1443,6 +2533,8 @@ function resetDiffState() {
   lastDiff = '';
   state.composer = null;
   state.reviewOpen = false;
+  state.picker = null;
+  state.fileFilter = '';
   state.collapsedFiles.clear();
   state.openedFiles.clear();
   state.collapsedDirs.clear();
@@ -1463,16 +2555,46 @@ async function applyRoute() {
     state.prKind = r.prKind;
     storageSet('revu.prKind', r.prKind);
   }
+  // Opening a PR from the connected view keeps it, so the sidebar can lead back.
+  if (r.view === 'prs' && !r.graph) state.graph = null;
+  // The address says how the view is searched, grouped and sorted. Without a group or tag,
+  // a list keeps this browser's last choice; a connected view starts at its defaults.
+  if (r.view === 'prs') {
+    if (r.graph) {
+      state.graphFilter = r.q;
+      state.graphGroup = r.group ?? 'distance';
+      state.graphOpenOnly = r.open;
+    } else {
+      state.prFilter = r.q;
+      if (r.group && r.group !== 'distance') state.prGroup = r.group;
+      if (r.tag) state.prTag = r.tag;
+    }
+    if (r.sort) state.prSort = r.sort;
+  }
   if (changed) resetDiffState();
+  if (r.view === 'prs' && r.graph) {
+    const g = state.graph;
+    if (g?.refs.join() === r.graph.join() && g.depth === r.depth && !g.error) {
+      render();
+      return syncHash();
+    }
+    const loading = loadGraph(r.graph, r.depth);
+    render();
+    syncHash();
+    return loading;
+  }
   render();
+  syncHash();
 
   try {
     if (state.view === 'prs') {
       if (!state.prLists[state.prKind] || isStale(state.prLists[state.prKind])) await loadPrs();
       else renderMain();
     } else if (state.view === 'pr') {
-      if (!state.prLists[state.prKind]) loadPrs();
       await refresh({ repos: false });
+    } else if (state.view === 'resolve') {
+      if (!state.repos.length) loadRepos().then(renderChrome);
+      await openResolver(state.repoId);
     } else {
       // The repo list decides which repo is selected, so it has to land before the first diff.
       if (!state.repos.length || !state.repoId) await loadRepos();
@@ -1487,23 +2609,28 @@ async function applyRoute() {
 const PR_POLL_MS = 60_000;
 const isStale = (list) => Date.now() - new Date(list.fetchedAt).getTime() > PR_POLL_MS;
 
-/** GitHub has no push channel here, so PR views poll while the tab is visible and catch up on focus. */
+/**
+ * GitHub has no push channel, so the server rebuilds the lists and announces each build on the
+ * event stream. This poll is the fallback: it catches up on focus and covers a dropped stream.
+ */
 function pollGitHub() {
   if (document.visibilityState !== 'visible' || state.busy) return;
   if (state.view === 'pr' && !state.composer) refresh({ repos: false });
   if (state.view === 'prs') {
     const list = state.prLists[state.prKind];
-    if (!list || isStale(list)) loadPrs();
+    if (state.graph) renderDashboard();
+    else if (!list || isStale(list)) loadPrs({ quiet: !!list });
     else renderDashboard();
   }
 }
 
-if (!token) {
-  $('#main').innerHTML = `<p class="empty">Open the URL printed by <code>revu serve</code>; it includes the access token.</p>`;
-} else {
-  window.addEventListener('hashchange', applyRoute);
-  document.addEventListener('visibilitychange', pollGitHub);
-  setInterval(pollGitHub, PR_POLL_MS);
-  applyRoute();
-  connect();
-}
+initResolver({ api, esc, toast, view: () => state.view, render: () => renderMain() });
+window.addEventListener('hashchange', applyRoute);
+document.addEventListener('visibilitychange', pollGitHub);
+setInterval(pollGitHub, PR_POLL_MS);
+applyRoute().then(() => {
+  // Preload every PR list, so switching tabs never waits and both tab counts show.
+  for (const { kind } of PR_KINDS) if (!state.prLists[kind]) loadPrs({ kind, quiet: true });
+});
+loadPins();
+connect();

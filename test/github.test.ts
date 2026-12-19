@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { DEFAULT_CONFIG, loadConfig } from '../src/config.ts';
+import { DEFAULT_CONFIG, loadConfig, setAllPrRepo } from '../src/config.ts';
 import {
   type GhRunner,
   botCheck,
@@ -24,6 +24,7 @@ function prNode(overrides: Record<string, unknown> = {}) {
     number: 7,
     title: 'Fix it',
     url: 'https://github.com/acme/app/pull/7',
+    state: 'OPEN',
     isDraft: false,
     createdAt: '2026-11-01T10:00:00Z',
     updatedAt: '2026-11-05T10:00:00Z',
@@ -137,12 +138,85 @@ test('the review list leaves code-gen PRs out of the search and counts them', as
   assert.match(searches[0].variables.q, /review-requested:@me .*-author:devops-albert-cicd -author:devops-albert -author:albert-atlantisbot sort:updated-desc/);
   assert.equal(list.items.length, 119);
   assert.equal(list.total, 119);
+  assert.equal(list.partial, false);
   assert.equal(list.codegen!.count, 900 - 120 + 1);
   assert.match(decodeURIComponent(list.codegen!.url), /author:devops-albert-cicd author:devops-albert author:albert-atlantisbot/);
   const details = calls.filter((c) => c.variables.ids);
   assert.equal(details.length, 8, '120 ids in batches of 15');
   assert.equal(details[0].variables.files, true, 'the review list loads changed files');
   assert.deepEqual(list.items.slice(0, 2).map((p) => p.number), [1, 2], 'search order is kept');
+});
+
+test('repos switched to all PRs add their other open PRs, marked untagged, without duplicates', async () => {
+  const searches: string[] = [];
+  const gh: GhRunner = async (_args, input: any) => {
+    if (input.query.includes('search(')) {
+      const q: string = input.variables.q;
+      searches.push(q);
+      // Requested: PR_1 and PR_2, with no code-gen PRs. The repo search finds PR_2 again plus PR_3.
+      const ids = q.includes('repo:') ? ['PR_2', 'PR_3'] : ['PR_1', 'PR_2'];
+      return JSON.stringify({
+        data: { viewer: { login: 'me' }, search: { issueCount: ids.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes: ids.map((id) => ({ id })) } },
+      });
+    }
+    return JSON.stringify({
+      data: { nodes: input.variables.ids.map((id: string) => prNode({ number: Number(id.slice(3)), author: { __typename: 'User', login: 'bo' }, files: { nodes: [] } })) },
+    });
+  };
+  const config = { ...DEFAULT_CONFIG, allPrRepos: ['acme/app', 'acme/web'] };
+  const list = await listPullRequests('review', config, gh);
+  const repoSearch = searches.find((q) => q.includes('repo:'))!;
+  assert.match(repoSearch, /^is:pr is:open archived:false -author:@me repo:acme\/app repo:acme\/web -author:devops-albert-cicd .*sort:updated-desc$/);
+  assert.deepEqual(list.items.map((p) => [p.number, p.untagged]), [[1, false], [2, false], [3, true]]);
+  assert.equal(list.total, 3);
+  assert.deepEqual(list.allPrRepos, ['acme/app', 'acme/web']);
+  assert.equal(list.codegen!.count, 0, 'the repo search does not change the code-gen count');
+
+  searches.length = 0;
+  await listPullRequests('review', DEFAULT_CONFIG, gh);
+  assert.ok(!searches.some((q) => q.includes('repo:')), 'no repo search when no repo is switched on');
+});
+
+test('a limit caps each search and keeps the newest PRs of both', async () => {
+  const searches: { q: string; first: number }[] = [];
+  const updated: Record<string, string> = { PR_1: '2026-11-05', PR_2: '2026-11-01', PR_3: '2026-11-03' };
+  const gh: GhRunner = async (_args, input: any) => {
+    if (input.query.includes('search(')) {
+      const { q, first } = input.variables;
+      searches.push({ q, first });
+      // Requested: PR_1, PR_2 of 30. The repo search: PR_3, PR_2 of 40.
+      const [ids, total] = q.includes('repo:') ? [['PR_3', 'PR_2'], 40] : [['PR_1', 'PR_2'], 30];
+      return JSON.stringify({
+        data: { viewer: { login: 'me' }, search: { issueCount: total, pageInfo: { hasNextPage: true, endCursor: 'c' }, nodes: ids.slice(0, first).map((id) => ({ id })) } },
+      });
+    }
+    return JSON.stringify({
+      data: { nodes: input.variables.ids.map((id: string) => prNode({ number: Number(id.slice(3)), updatedAt: `${updated[id]}T00:00:00Z`, author: { __typename: 'User', login: 'bo' }, files: { nodes: [] } })) },
+    });
+  };
+  const list = await listPullRequests('review', { ...DEFAULT_CONFIG, allPrRepos: ['acme/app'] }, gh, 2);
+  assert.deepEqual(searches.filter((s) => !s.q.endsWith('archived:false')).map((s) => s.first), [2, 2], 'each search asks for at most the limit');
+  assert.deepEqual(list.items.map((p) => [p.number, p.untagged]), [[1, false], [3, true]], 'the newest two of PR_1, PR_2, PR_3');
+  // 30 requested, plus 40 in the repo less the one overlap seen (PR_2).
+  assert.equal(list.total, 69);
+  assert.equal(list.partial, true);
+});
+
+test('a batch GitHub fails on is loaded again in smaller ones, in the same order', async () => {
+  const sizes: number[] = [];
+  const gh: GhRunner = async (_args, input: any) => {
+    if (input.query.includes('search(')) {
+      const nodes = Array.from({ length: 20 }, (_, i) => ({ id: `PR_${i + 1}` }));
+      return JSON.stringify({ data: { viewer: { login: 'me' }, search: { issueCount: 20, pageInfo: { hasNextPage: false, endCursor: null }, nodes } } });
+    }
+    const { ids } = input.variables;
+    sizes.push(ids.length);
+    if (ids.length > 5) throw new Error('gh: HTTP 502');
+    return JSON.stringify({ data: { nodes: ids.map((id: string) => prNode({ number: Number(id.slice(3)) })) } });
+  };
+  const list = await listPullRequests('authored', DEFAULT_CONFIG, gh);
+  assert.deepEqual(list.items.map((p) => p.number), Array.from({ length: 20 }, (_, i) => i + 1));
+  assert.deepEqual(sizes.sort((a, b) => a - b), [5, 5, 5, 5, 15]);
 });
 
 test('the authored list loads no files and keeps bot-authored PRs', async () => {
@@ -290,4 +364,20 @@ test('config merges a user file over the defaults and rejects bad regexes', asyn
   assert.deepEqual(c.migrationPaths, DEFAULT_CONFIG.migrationPaths);
   writeFileSync(join(dir, 'bad.json'), JSON.stringify({ migrationPaths: ['('] }));
   await assert.rejects(loadConfig(join(dir, 'bad.json')), /invalid regex/);
+});
+
+test('setAllPrRepo adds and removes a repo and keeps the rest of the file', async () => {
+  const { mkdtempSync, readFileSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'revu-config-'));
+  const file = join(dir, 'nested', 'c.json');
+  assert.deepEqual(await setAllPrRepo('acme/web', true, file), ['acme/web'], 'creates the file when missing');
+  writeFileSync(file, JSON.stringify({ bots: ['x'], allPrRepos: ['acme/web'] }));
+  assert.deepEqual(await setAllPrRepo('acme/app', true, file), ['acme/app', 'acme/web']);
+  assert.deepEqual(await setAllPrRepo('acme/app', true, file), ['acme/app', 'acme/web'], 'adding twice keeps one');
+  assert.deepEqual(await setAllPrRepo('acme/web', false, file), ['acme/app']);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { bots: ['x'], allPrRepos: ['acme/app'] });
+  assert.deepEqual((await loadConfig(file)).allPrRepos, ['acme/app']);
+  await assert.rejects(setAllPrRepo('not a repo', true, file), /owner\/name/);
 });

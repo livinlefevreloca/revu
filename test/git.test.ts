@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -55,6 +56,13 @@ test('discovers repos under a root and their linked worktrees', async () => {
   assert.equal(found.length, 2);
   assert.equal(new Set(found.map((f) => f.commonDir)).size, 1);
   assert.notEqual(found[0].id, found[1].id);
+});
+
+test('leaves out worktrees whose folder was deleted', async () => {
+  const wt = await makeRepo();
+  for (const name of ['kept', 'gone']) run(wt.path, 'worktree', 'add', '-q', join(wt.path, '.worktrees', name), '-b', name);
+  rmSync(join(wt.path, '.worktrees', 'gone'), { recursive: true });
+  assert.deepEqual((await discoverWorktrees([wt.path])).map((w) => w.name), [wt.name, 'kept']);
 });
 
 test('refuses paths that escape the worktree', () => {

@@ -20,10 +20,23 @@
       <div class="mode" id="mode" role="group" aria-label="Diff mode">
         <button data-action="mode" data-mode="unstaged">Unstaged</button>
         <button data-action="mode" data-mode="head">All uncommitted</button>
+        <button data-action="mode" data-mode="base" title="Everything since the branch left a base you choose, like a PR against it">Against base</button>
+      </div>
+      <div id="dash-select" class="select-bar" hidden>
+        <b id="select-count"></b>
+        <button class="btn small primary" data-action="pr-copy" title="Copy the link to every selected PR, one per line">Copy links</button>
+        <button class="btn small" data-action="pr-only" title="A view of just these PRs, which you can pin">Show only selected</button>
+        <button class="btn small" data-action="pr-graph" title="Every PR that mentions these, is mentioned by them, or shares their branch name">Show connected PRs</button>
+        <span class="picker-anchor"><button class="btn small" data-action="bulk-picker" title="Ask the same people or teams to review every selected open PR">Request review</button><div id="bulk-picker"></div></span>
+        <span class="picker-anchor"><button class="btn small" data-action="bulk-menu" aria-haspopup="menu">Actions ▾</button><div id="bulk-menu"></div></span>
+        <button class="btn small" data-action="pr-select-branch" title="Also select the PRs in this list with the same branch names">Select same branch</button>
+        <button class="btn small" data-action="pr-select-none">Clear</button>
       </div>
       <span class="spacer"></span>
       <span id="live" class="live" title="Live updates"></span>
+      <div id="pins-slot" class="review-slot"></div>
       <div id="review-slot" class="review-slot"></div>
+      <a href="/logout" class="sign-out">Sign out</a>
     </header>
     <div class="layout" id="layout">
       <nav class="sidebar">

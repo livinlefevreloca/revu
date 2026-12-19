@@ -16,7 +16,8 @@ export interface Worktree {
   name: string;
 }
 
-export type DiffMode = 'unstaged' | 'head';
+/** unstaged: index to working tree. head: HEAD to working tree. base: the merge base with a chosen ref to working tree. */
+export type DiffMode = 'unstaged' | 'head' | 'base';
 
 export interface DiffLine {
   kind: 'context' | 'add' | 'del';
@@ -112,13 +113,18 @@ export async function readHeadFile(wt: Worktree, path: string): Promise<string |
 }
 
 /**
- * Uncommitted changes in a worktree. "unstaged" compares the index to the working
- * tree; "head" compares HEAD to the working tree, so staged changes show too.
- * Untracked files are included in both modes as all-added files.
+ * Changes in a worktree. "unstaged" compares the index to the working tree; "head"
+ * compares HEAD to the working tree, so staged changes show too; "base" compares the
+ * merge base of HEAD and `base` to the working tree, like a PR against that base plus
+ * uncommitted work. Untracked files are included in every mode as all-added files.
  */
-export async function diffWorktree(wt: Worktree, mode: DiffMode = 'unstaged'): Promise<FileDiff[]> {
+export async function diffWorktree(wt: Worktree, mode: DiffMode = 'unstaged', base?: string): Promise<FileDiff[]> {
   const args = ['diff', '--no-color', '--no-ext-diff', '-U3', '-M'];
   if (mode === 'head' && (await headSha(wt))) args.push('HEAD');
+  if (mode === 'base') {
+    if (!base) throw new Error('base mode needs a base ref');
+    args.push('--merge-base', base, '--');
+  }
   const files = parseUnifiedDiff(await git(wt.path, args));
   const untracked = (await git(wt.path, ['ls-files', '--others', '--exclude-standard', '-z']))
     .split('\0')
@@ -224,10 +230,12 @@ function makeWorktree(path: string, commonDir: string): Worktree {
 async function linkedWorktrees(wt: Worktree): Promise<Worktree[]> {
   try {
     const out = await git(wt.path, ['worktree', 'list', '--porcelain']);
+    // One blank-line separated block per worktree. Git keeps listing ones whose folder was
+    // deleted, marked prunable.
     return out
-      .split('\n')
-      .filter((l) => l.startsWith('worktree '))
-      .map((l) => l.slice('worktree '.length))
+      .split('\n\n')
+      .filter((block) => block.startsWith('worktree ') && !/^prunable\b/m.test(block))
+      .map((block) => block.split('\n')[0].slice('worktree '.length))
       .filter((p) => p !== wt.path)
       .map((p) => makeWorktree(p, wt.commonDir));
   } catch {

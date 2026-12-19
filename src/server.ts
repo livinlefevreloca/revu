@@ -1,34 +1,49 @@
-import { randomBytes } from 'node:crypto';
 import { type FSWatcher, watch } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
 import { homedir, networkInterfaces } from 'node:os';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { Auth, setPasswordCommand } from './auth.ts';
 import { type DiffMode, type Worktree, currentBranch, diffWorktree, discoverWorktrees, git } from './git.ts';
-import { loadConfig } from './config.ts';
+import { loadConfig, setAllPrRepo } from './config.ts';
+import { ClaudeJobs, resolvePrompt } from './claude.ts';
+import { abortOperation, conflictState, finishOperation, markResolved, mergeLeavingConflicts, saveConflictFile } from './conflicts.ts';
+import { LocalGitError, checkoutPr, cloneFor, defaultBranch, listRefs, localBranchFor, mergeDefault, verifyBase, worktreeOnBranch } from './local.ts';
+import { DEFAULT_DEPTH, MAX_DEPTH, connectedPullRequests } from './graph.ts';
+import { GraphCache } from './graph-cache.ts';
 import {
   GitHubError,
   type PrList,
   type PrListKind,
   addPendingComment,
+  closePullRequest,
+  markReadyForReview,
   discardPendingReview,
   getPullRequest,
   listPullRequests,
+  mapLimit,
   parsePrRef,
   postSingleComment,
+  refString,
+  removeReviewRequests,
+  requestReviewers,
+  searchReviewers,
   replyToThread,
+  runGh,
   setThreadResolved,
   startPendingReview,
   submitPrReview,
 } from './github.ts';
+import { PinError, PinStore } from './pins.ts';
+import { PrSearch, type PrVersion } from './search.ts';
 import { type Actor, ReviewError, STATUSES, type Status, Store, VERDICTS, type Verdict } from './store.ts';
 
 export interface ServeOptions {
   roots: string[];
   port: number;
-  /** Interface to listen on. Anything but loopback exposes revu to the network, guarded only by the token. */
+  /** Interface to listen on. Anything but loopback exposes revu to the network, guarded only by the password. */
   host?: string;
   actor: Actor;
 }
@@ -40,11 +55,16 @@ const VENDOR_FILES: Record<string, string> = {
   '/vendor/github.css': join(HLJS_DIR, 'styles', 'github.min.css'),
   '/vendor/github-dark.css': join(HLJS_DIR, 'styles', 'github-dark.min.css'),
 };
-const TOKEN_FILE = join(homedir(), '.config', 'revu', 'token');
+/** Holds data/auth/, the password hash and cookie secret. */
+const AUTH_HOME = join(homedir(), '.config', 'revu');
 const MAX_BODY_BYTES = 1024 * 1024;
 const DEBOUNCE_MS = 250;
-// A PR list takes GitHub 15-20 seconds to build; reloads within this window reuse it.
+// A PR list takes GitHub 15-20 seconds to build. Lists older than this are rebuilt in the
+// background: at this interval while a browser is connected, or on the next request.
 const PR_LIST_TTL_MS = 120_000;
+const PR_LIST_KINDS: PrListKind[] = ['review', 'authored'];
+// At startup the newest PRs of each list load on their own too, to show while the whole list loads.
+const PR_FIRST_PAGE = 50;
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -53,19 +73,19 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 /**
- * Serve the review UI on 127.0.0.1. API calls need the token printed at startup
- * (kept in ~/.config/revu/token so bookmarks survive restarts), since the server
- * can read any file in the watched worktrees.
+ * Serve the review UI on 127.0.0.1. Everything needs a password sign-in (see auth.ts),
+ * since the server can read any file in the watched worktrees and act on GitHub.
  */
 export async function serve(opts: ServeOptions): Promise<void> {
-  const token = await loadToken();
+  const auth = new Auth(AUTH_HOME);
   const loopback = ['127.0.0.1', 'localhost', '::1'].includes(opts.host ?? '127.0.0.1');
   let worktrees = await discoverWorktrees(opts.roots);
   const clients = new Set<ServerResponse>();
-  const notify = debounced((repo: string) => {
-    const payload = `data: ${JSON.stringify({ repo })}\n\n`;
+  const broadcast = (data: object) => {
+    const payload = `data: ${JSON.stringify(data)}\n\n`;
     for (const c of clients) c.write(payload);
-  });
+  };
+  const notify = debounced((repo: string) => broadcast({ repo }));
   // git status and git diff are the slow calls (seconds across a hundred worktrees),
   // so results are kept per worktree until the watcher reports a change in it.
   const cache = new Map<string, Promise<unknown>>();
@@ -84,21 +104,104 @@ export async function serve(opts: ServeOptions): Promise<void> {
   };
   let watchers = watchAll(worktrees, onChange);
 
-  // PR lists by kind, refetched after PR_LIST_TTL_MS, on request, or after revu writes to a PR.
-  const prLists = new Map<PrListKind, { at: number; list: Promise<PrList> }>();
-  const prList = (kind: PrListKind, refresh: boolean): Promise<PrList> => {
-    const hit = prLists.get(kind);
-    if (hit && !refresh && Date.now() - hit.at < PR_LIST_TTL_MS) return hit.list;
-    const entry = { at: Date.now(), list: loadConfig().then((config) => listPullRequests(kind, config)) };
-    entry.list.catch(() => prLists.get(kind) === entry && prLists.delete(kind));
-    prLists.set(kind, entry);
-    return entry.list;
+  // PR lists by kind. Both load at startup, so the dashboard opens without waiting on GitHub.
+  // A request gets the cached list at once, even a stale one; a stale list is rebuilt behind
+  // it, and every finished build is announced on the event stream so open pages pick it up.
+  const prLists = new Map<PrListKind, { at: number; list: PrList }>();
+  const prBuilds = new Map<PrListKind, { gen: number; list: Promise<PrList> }>();
+  let prGen = 0;
+  const prSearch = new PrSearch();
+  /** The newest PRs of each list, until the first whole list is in. */
+  const prFirstPages = new Map<PrListKind, Promise<PrList>>();
+  const buildPrList = (kind: PrListKind, fresh = false): Promise<PrList> => {
+    const running = prBuilds.get(kind);
+    // A forced build does not join one already running: that one may predate a write to GitHub.
+    if (running && !fresh) return running.list;
+    const gen = ++prGen;
+    const list = loadConfig().then((config) => listPullRequests(kind, config));
+    prBuilds.set(kind, { gen, list });
+    list.then(
+      (done) => {
+        if (prBuilds.get(kind)?.gen !== gen) return; // a newer build replaced this one
+        prBuilds.delete(kind);
+        prFirstPages.delete(kind);
+        prLists.set(kind, { at: Date.now(), list: done });
+        broadcast({ prs: kind, fetchedAt: done.fetchedAt });
+        // Have the text ready before anyone searches. Only new and changed PRs are loaded.
+        prSearch.index(done.items).catch((err) => console.error(`revu: indexing the ${kind} PRs failed: ${(err as Error).message}`));
+      },
+      (err) => {
+        if (prBuilds.get(kind)?.gen === gen) prBuilds.delete(kind);
+        console.error(`revu: loading the ${kind} PR list failed: ${(err as Error).message}`);
+      },
+    );
+    return list;
   };
-  /** Run a write against a PR, then drop cached lists so approval and activity show the change. */
+  const prList = async (kind: PrListKind, refresh: boolean): Promise<PrList> => {
+    const hit = prLists.get(kind);
+    if (!hit || refresh) {
+      const whole = buildPrList(kind, refresh);
+      const first = refresh ? undefined : prFirstPages.get(kind);
+      return first ? first.catch(() => whole) : whole;
+    }
+    if (Date.now() - hit.at >= PR_LIST_TTL_MS) buildPrList(kind).catch(() => {});
+    return hit.list;
+  };
+  for (const kind of PR_LIST_KINDS) {
+    const first = loadConfig().then((config) => listPullRequests(kind, config, undefined, PR_FIRST_PAGE));
+    first.catch(() => {}); // a request falls back to the whole list
+    prFirstPages.set(kind, first);
+    buildPrList(kind).catch(() => {});
+  }
+  // Keep the lists fresh only while someone is looking; otherwise the next request catches up.
+  setInterval(() => {
+    if (clients.size) for (const kind of PR_LIST_KINDS) buildPrList(kind).catch(() => {});
+  }, PR_LIST_TTL_MS).unref();
+  /** Drop the cached lists and rebuild them; requests until then wait for the new ones. */
+  const rebuildPrLists = () => {
+    prLists.clear();
+    prFirstPages.clear();
+    for (const kind of PR_LIST_KINDS) buildPrList(kind, true).catch(() => {});
+  };
+  /** Run a write against a PR, then rebuild the lists so approval and activity show the change. */
   const prWrite = async (fn: () => Promise<void>) => {
     await fn();
-    prLists.clear();
+    rebuildPrLists();
     return { ok: true };
+  };
+
+  /** Run a GitHub write on each PR, four at a time; one failing does not stop the rest. */
+  const eachPr = async (prs: unknown, fn: (ref: ReturnType<typeof parsePrRef>) => Promise<void>) => {
+    if (!Array.isArray(prs) || !prs.length || prs.length > 50) throw new HttpError(400, 'name between 1 and 50 pull requests');
+    const refs = prs.map((p) => parsePrRef(str(p)));
+    const results = await mapLimit(refs, 4, async (ref) => {
+      try {
+        await fn(ref);
+        return { ref: refString(ref), error: null as string | null };
+      } catch (err) {
+        return { ref: refString(ref), error: (err as Error).message };
+      }
+    });
+    if (results.some((r) => !r.error)) rebuildPrLists();
+    return results;
+  };
+
+  const claude = new ClaudeJobs();
+  const graphCache = new GraphCache();
+  const pins = new PinStore();
+  /** Change the pins, and tell every open page to reload them. */
+  const pinWrite = async <T>(fn: () => Promise<T>) => {
+    const result = await fn();
+    broadcast({ pins: true });
+    return result;
+  };
+
+  /** Find worktrees again, e.g. after one was added, and watch the new set. */
+  const rescan = async () => {
+    worktrees = await discoverWorktrees(opts.roots);
+    watchers.forEach((w) => w.close());
+    cache.clear();
+    watchers = watchAll(worktrees, onChange);
   };
 
   const byId = (id: unknown): Worktree => {
@@ -111,24 +214,28 @@ export async function serve(opts: ServeOptions): Promise<void> {
     'GET /api/repos': async () => ({ me: opts.actor, repos: await Promise.all(worktrees.map((wt) => cached(`${wt.id}:summary`, () => repoSummary(wt, opts.actor)))) }),
 
     'POST /api/rescan': async () => {
-      worktrees = await discoverWorktrees(opts.roots);
-      watchers.forEach((w) => w.close());
-      cache.clear();
-      watchers = watchAll(worktrees, onChange);
+      await rescan();
       return { count: worktrees.length };
     },
 
     'GET /api/diff': async (_req, url) => {
       const wt = byId(url.searchParams.get('repo'));
-      const mode: DiffMode = url.searchParams.get('mode') === 'head' ? 'head' : 'unstaged';
+      const m = url.searchParams.get('mode');
+      const mode: DiffMode = m === 'head' || m === 'base' ? m : 'unstaged';
+      // Base mode diffs against a ref chosen in this browser, origin's default branch unless set.
+      let base: string | null = null;
+      if (mode === 'base') {
+        base = url.searchParams.get('base') || `origin/${await defaultBranch(wt)}`;
+        await verifyBase(wt, base);
+      }
       const store = new Store(wt);
       const [files, threads, reviews] = await Promise.all([
-        cached(`${wt.id}:diff:${mode}`, () => diffWorktree(wt, mode)),
+        cached(`${wt.id}:diff:${mode}:${base ?? ''}`, () => diffWorktree(wt, mode, base ?? undefined)),
         store.listThreads(opts.actor),
         store.listReviews(opts.actor),
       ]);
       const pendingReview = reviews.find((r) => r.state === 'pending' && r.author === opts.actor.name) ?? null;
-      return { repo: wt, files, threads, reviews, pendingReview };
+      return { repo: wt, files, threads, reviews, pendingReview, base };
     },
 
     'POST /api/comment': async (req) => {
@@ -193,7 +300,169 @@ export async function serve(opts: ServeOptions): Promise<void> {
       return prList(kind, url.searchParams.get('refresh') === '1');
     },
 
+    // PRs connected to the given ones by mentions or a shared branch name.
+    'GET /api/prs/graph': async (_req, url) => {
+      const starts = (url.searchParams.get('prs') ?? '').split(',').filter(Boolean).map(parsePrRef);
+      if (!starts.length || starts.length > 50) throw new HttpError(400, 'give between 1 and 50 pull requests');
+      const depth = Number(url.searchParams.get('depth') ?? DEFAULT_DEPTH);
+      if (!Number.isInteger(depth) || depth < 0 || depth > MAX_DEPTH) throw new HttpError(400, `depth must be 0 to ${MAX_DEPTH}`);
+      // Answered from the cache unless the page asks for it fresh (its Refresh button).
+      const key = GraphCache.key(starts.map(refString), depth);
+      const cached = url.searchParams.get('refresh') === '1' ? undefined : await graphCache.get(key);
+      if (cached) return cached;
+      const graph = await connectedPullRequests(starts, await loadConfig(), undefined, depth);
+      await graphCache.set(key, graph);
+      return graph;
+    },
+
+    // Which of the given PRs have each term in their descriptions, comments, files and so on.
+    'POST /api/prs/search': async (req) => {
+      const b = await body(req);
+      if (!Array.isArray(b.terms) || !Array.isArray(b.prs) || b.terms.length > 20) throw new HttpError(400, 'expected prs and up to 20 terms');
+      const prs: PrVersion[] = b.prs.map((p) => {
+        parsePrRef(str(p?.ref));
+        return { ref: p.ref, updatedAt: str(p.updatedAt) };
+      });
+      return { hits: await prSearch.search(prs, b.terms.map((t) => str(t))) };
+    },
+
+    // ----- pinned views -----
+
+    'GET /api/pins': async () => ({ pins: await pins.list() }),
+
+    'POST /api/pins': async (req) => {
+      const b = await body(req);
+      return pinWrite(() => pins.add({ name: str(b.name), hash: str(b.hash), filter: str(b.filter, true) ?? '', group: str(b.group, true) }));
+    },
+
+    'POST /api/pins/rename': async (req) => {
+      const b = await body(req);
+      return pinWrite(() => pins.rename(str(b.id), str(b.name)));
+    },
+
+    'POST /api/pins/update': async (req) => {
+      const b = await body(req);
+      return pinWrite(() => pins.update(str(b.id), { hash: str(b.hash), filter: str(b.filter, true) ?? '', group: str(b.group, true) }));
+    },
+
+    'POST /api/pins/delete': async (req) => {
+      const b = await body(req);
+      await pinWrite(() => pins.remove(str(b.id)));
+      return { ok: true };
+    },
+
+    // Show every open PR in a repo on the review list, or only the ones the viewer is asked on.
+    'POST /api/prs/all-repos': async (req) => {
+      const b = await body(req);
+      const allPrRepos = await setAllPrRepo(str(b.repo), b.on === true);
+      rebuildPrLists();
+      return { ok: true, allPrRepos };
+    },
+
     'GET /api/pr': async (_req, url) => getPullRequest(parsePrRef(url.searchParams.get('pr') ?? '')),
+
+    // ----- local git: PR worktrees, merging the default branch, bases to diff against -----
+
+    // Whether a PR's branch is checked out locally, and whether there is a clone to check it out into.
+    'GET /api/pr/local': async (_req, url) => {
+      const ref = parsePrRef(url.searchParams.get('pr') ?? '');
+      const clone = await cloneFor(worktrees, `${ref.owner}/${ref.repo}`);
+      if (!clone) return { clone: null, repo: null };
+      const branch = localBranchFor({ number: ref.number, headRefName: url.searchParams.get('head') ?? '', crossRepository: url.searchParams.get('cross') === '1' });
+      const path = branch ? await worktreeOnBranch(clone, branch) : null;
+      return { clone: clone.path, repo: worktrees.find((w) => w.path === path)?.id ?? null };
+    },
+
+    // Check a PR's branch out into <clone>/.worktrees/, or find the worktree that has it.
+    'POST /api/pr/checkout': async (req) => {
+      const ref = parsePrRef(str((await body(req)).pr));
+      const repo = `${ref.owner}/${ref.repo}`;
+      const clone = await cloneFor(worktrees, repo);
+      if (!clone) throw new HttpError(404, `no clone of ${repo} under ${opts.roots.join(', ')}`);
+      const info = JSON.parse(await runGh(['pr', 'view', String(ref.number), '-R', repo, '--json', 'headRefName,isCrossRepository']));
+      const result = await checkoutPr(clone, { number: ref.number, headRefName: info.headRefName, crossRepository: info.isCrossRepository });
+      if (result.created) await rescan();
+      const wt = worktrees.find((w) => w.path === result.path);
+      if (!wt) throw new HttpError(500, `checked out ${result.branch} at ${result.path}, but it is not under the watched roots`);
+      return { ...result, repo: wt.id };
+    },
+
+    // Fetch origin's default branch and merge it into this worktree's branch; never pushes.
+    'POST /api/worktree/merge-default': async (req) => {
+      const wt = byId((await body(req)).repo);
+      const result = await mergeDefault(wt);
+      onChange(wt.id);
+      return result;
+    },
+
+    // ----- merge conflicts: resolving a PR's conflicts with its base in a local worktree -----
+
+    // Check the PR out (or reuse its worktree) and merge its base in, leaving conflicts for the resolver.
+    'POST /api/pr/resolve-start': async (req) => {
+      const ref = parsePrRef(str((await body(req)).pr));
+      const repo = `${ref.owner}/${ref.repo}`;
+      const clone = await cloneFor(worktrees, repo);
+      if (!clone) throw new HttpError(404, `no clone of ${repo} under ${opts.roots.join(', ')}`);
+      const info = JSON.parse(await runGh(['pr', 'view', String(ref.number), '-R', repo, '--json', 'headRefName,baseRefName,isCrossRepository']));
+      const checkout = await checkoutPr(clone, { number: ref.number, headRefName: info.headRefName, crossRepository: info.isCrossRepository });
+      if (checkout.created) await rescan();
+      const wt = worktrees.find((w) => w.path === checkout.path);
+      if (!wt) throw new HttpError(500, `checked out ${checkout.branch} at ${checkout.path}, but it is not under the watched roots`);
+      const merge = await mergeLeavingConflicts(wt, info.baseRefName);
+      onChange(wt.id);
+      return { repo: wt.id, path: wt.path, branch: checkout.branch, ...merge };
+    },
+
+    'GET /api/conflicts': async (_req, url) => {
+      const wt = byId(url.searchParams.get('repo'));
+      return { repo: wt, ...(await conflictState(wt)), claude: claude.get(wt) };
+    },
+
+    'POST /api/conflicts/save': async (req) => {
+      const b = await body(req);
+      const wt = byId(b.repo);
+      await saveConflictFile(wt, str(b.path), typeof b.content === 'string' ? b.content : '');
+      return { ok: true };
+    },
+
+    'POST /api/conflicts/mark': async (req) => {
+      const b = await body(req);
+      await markResolved(byId(b.repo), str(b.path));
+      return { ok: true };
+    },
+
+    'POST /api/conflicts/finish': async (req) => ({ message: await finishOperation(byId((await body(req)).repo)) }),
+
+    'POST /api/conflicts/abort': async (req) => ({ message: await abortOperation(byId((await body(req)).repo)) }),
+
+    // Have Claude Code resolve the files that still have markers; the page hears back on the event stream.
+    'POST /api/conflicts/claude': async (req) => {
+      const wt = byId((await body(req)).repo);
+      const state = await conflictState(wt);
+      const files = state.files.filter((f) => f.conflicts > 0).map((f) => f.path);
+      if (!files.length) throw new HttpError(400, 'no conflict markers left to resolve');
+      const prompt = resolvePrompt(files, state.operation ?? 'merge', state.theirs);
+      try {
+        return claude.start(wt, files, prompt, () => {
+          onChange(wt.id);
+          broadcast({ claude: wt.id });
+        });
+      } catch (err) {
+        throw new HttpError(409, (err as Error).message);
+      }
+    },
+
+    'POST /api/conflicts/claude/stop': async (req) => {
+      claude.stop(byId((await body(req)).repo));
+      return { ok: true };
+    },
+
+    // Bases to offer in base mode, and origin's default branch.
+    'GET /api/refs': async (_req, url) => {
+      const wt = byId(url.searchParams.get('repo'));
+      const [refs, def] = await Promise.all([listRefs(wt), defaultBranch(wt).catch(() => null)]);
+      return { refs, defaultBranch: def };
+    },
 
     'POST /api/pr/comment': async (req) => {
       const b = await body(req);
@@ -224,6 +493,35 @@ export async function serve(opts: ServeOptions): Promise<void> {
       return prWrite(() => discardPendingReview(str(b.reviewId)));
     },
 
+    // People and teams to ask for a review, matching what was typed.
+    'GET /api/pr/reviewers': async (_req, url) => {
+      const q = (url.searchParams.get('q') ?? '').trim();
+      if (!q || q.length > 100) throw new HttpError(400, 'type part of a name');
+      return { reviewers: await searchReviewers(parsePrRef(url.searchParams.get('pr') ?? ''), q) };
+    },
+
+    'POST /api/pr/reviewers': async (req) => {
+      const b = await body(req);
+      const ref = parsePrRef(str(b.pr));
+      const reviewers = reviewerList(b.reviewers);
+      return prWrite(() => (b.remove === true ? removeReviewRequests(ref, reviewers) : requestReviewers(ref, reviewers)));
+    },
+
+    // Ask the same people on several PRs. Each PR succeeds or fails on its own.
+    'POST /api/prs/reviewers': async (req) => {
+      const b = await body(req);
+      const reviewers = reviewerList(b.reviewers);
+      return { results: await eachPr(b.prs, (ref) => requestReviewers(ref, reviewers)) };
+    },
+
+    // Approve, close, or mark ready for review several PRs. Never merges.
+    'POST /api/prs/bulk': async (req) => {
+      const b = await body(req);
+      const act = BULK_ACTIONS[str(b.action)];
+      if (!act) throw new HttpError(400, `action must be one of ${Object.keys(BULK_ACTIONS).join(', ')}`);
+      return { results: await eachPr(b.prs, act) };
+    },
+
     'POST /api/pr/reply': async (req) => {
       const b = await body(req);
       const text = str(b.body).trim();
@@ -242,13 +540,12 @@ export async function serve(opts: ServeOptions): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     try {
       // On loopback, reject other Host headers so a malicious page cannot reach us through DNS
-      // rebinding. Listening on the network means other names are expected; the token still guards the API.
+      // rebinding. Listening on the network means other names are expected; the password still guards everything.
       if (loopback && !/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? '')) throw new HttpError(403, 'bad host');
 
-      if (!url.pathname.startsWith('/api/')) return await serveStatic(url.pathname, res);
+      if (await auth.gate(req, res, url)) return;
 
-      const supplied = req.headers['x-revu-token'] ?? url.searchParams.get('token');
-      if (supplied !== token) throw new HttpError(401, 'missing or wrong token');
+      if (!url.pathname.startsWith('/api/')) return await serveStatic(url.pathname, res);
 
       if (url.pathname === '/api/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
@@ -267,7 +564,7 @@ export async function serve(opts: ServeOptions): Promise<void> {
       sendJson(res, 200, await handler(req, url));
     } catch (err) {
       if (err instanceof HttpError) sendJson(res, err.status, { error: err.message });
-      else if (err instanceof ReviewError) sendJson(res, 400, { error: err.message });
+      else if (err instanceof ReviewError || err instanceof LocalGitError || err instanceof PinError) sendJson(res, 400, { error: err.message });
       else if (err instanceof GitHubError) sendJson(res, 502, { error: `GitHub: ${err.message}` });
       else {
         console.error(err);
@@ -280,14 +577,28 @@ export async function serve(opts: ServeOptions): Promise<void> {
   await new Promise<void>((resolve) => server.listen(opts.port, host, resolve));
   const port = (server.address() as { port: number }).port;
   console.log(`revu: watching ${worktrees.length} worktree(s) as ${opts.actor.name}`);
-  console.log(`revu: http://127.0.0.1:${port}/?token=${token}`);
+  console.log(`revu: http://127.0.0.1:${port}/`);
   if (!loopback) {
-    for (const addr of lanAddresses()) console.log(`revu: http://${addr}:${port}/?token=${token}`);
-    console.log('revu: listening on the network over plain HTTP; anyone with the token can read these repos and act on GitHub as you');
+    for (const addr of lanAddresses()) console.log(`revu: http://${addr}:${port}/`);
+    console.log('revu: listening on the network over plain HTTP; anyone with the password can read these repos and act on GitHub as you');
   }
+  if (!(await auth.configured())) console.log(`revu: closed until a password is set: ${setPasswordCommand(AUTH_HOME)}`);
 }
 
 /** IPv4 addresses of this machine's non-internal interfaces, for printing reachable URLs. */
+const BULK_ACTIONS: Record<string, (ref: ReturnType<typeof parsePrRef>) => Promise<void>> = {
+  approve: (ref) => submitPrReview(ref, null, 'approve', ''),
+  close: (ref) => closePullRequest(ref),
+  ready: (ref) => markReadyForReview(ref),
+};
+
+/** People and teams from a request body: [{ kind: "user" | "team", login }]. */
+function reviewerList(value: unknown): { kind: 'user' | 'team'; login: string }[] {
+  const list = Array.isArray(value) ? value.map((r: any) => ({ kind: r?.kind === 'team' ? ('team' as const) : ('user' as const), login: str(r?.login) })) : [];
+  if (!list.length || list.length > 20) throw new HttpError(400, 'name between 1 and 20 reviewers');
+  return list;
+}
+
 function lanAddresses(): string[] {
   return Object.values(networkInterfaces())
     .flat()
@@ -360,16 +671,6 @@ async function serveStatic(pathname: string, res: ServerResponse): Promise<void>
     'cache-control': vendor ? 'max-age=86400' : 'no-store',
   });
   res.end(content);
-}
-
-async function loadToken(): Promise<string> {
-  const existing = (await readFile(TOKEN_FILE, 'utf8').catch(() => '')).trim();
-  if (existing) return existing;
-  const token = randomBytes(16).toString('hex');
-  await mkdir(dirname(TOKEN_FILE), { recursive: true });
-  await writeFile(TOKEN_FILE, token + '\n', { mode: 0o600 });
-  await chmod(TOKEN_FILE, 0o600);
-  return token;
 }
 
 function debounced(fn: (key: string) => void): (key: string) => void {
